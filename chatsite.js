@@ -126,6 +126,16 @@ async function ownMessage(env, name) {
 }
 const MAX_UPLOAD = 8 * 1024 * 1024;
 const MAX_FILES = 5;
+const LARGE_UPLOAD = 200 * 1024 * 1024, CHUNK = 4 * 1024 * 1024;
+async function uploadProof(env, ...parts) {
+  const key = await crypto.subtle.importKey("raw", new TextEncoder().encode(env.GOOGLE_CLIENT_SECRET), {name:"HMAC",hash:"SHA-256"}, false, ["sign"]);
+  const sig = await crypto.subtle.sign("HMAC",key,new TextEncoder().encode(JSON.stringify(parts)));
+  return Array.from(new Uint8Array(sig), b => b.toString(16).padStart(2,"0")).join("");
+}
+function googleUploadUrl(value) {
+  try { const u = new URL(value); return u.protocol === "https:" && u.hostname === "chat.googleapis.com" && /^\/(?:resumable\/)?upload\/v1\//.test(u.pathname) && !u.username && !u.password && !u.port; } catch {return false;}
+}
+
 const cleanName = (n) => String(n || "").replace(/[\r\n\0]/g, " ").trim().slice(0, 80);
 function b64bytes(b64) {
   const bin = atob(b64);
@@ -307,12 +317,46 @@ export async function chatSiteApi(req, env, url) {
       if (!ref || ref.length > 3000 || ref.includes("..")) return J({ error: "קובץ לא תקין" }, 400);
       const name = String(url.searchParams.get("name") || "file").replace(/["\r\n]/g, "").slice(0, 150);
       const tok2 = await accessToken(env);
-      const r = await fetch(`${CHAT}media/${ref}?alt=media`, { headers: { Authorization: "Bearer " + tok2 } });
+      const range = url.searchParams.get("range") || "";
+      if (range && !/^bytes=\d+-\d+$/.test(range)) return J({error:"טווח לא תקין"},400);
+      const r = await fetch(`${CHAT}media/${ref}?alt=media`, { headers: { Authorization: "Bearer " + tok2, ...(range ? {Range:range} : {}) } });
+      if (r.status === 416 && range) return J({error:"סוף הקובץ"},416);
       if (!r.ok) return J({ error: "לא הצלחתי להוריד את הקובץ" }, 502);
       // תמונות, שמע, וידאו ו-PDF נפתחים בדפדפן; כל סוג אחר (למשל HTML) יורד כקובץ, כדי שלא ירוץ כדף על כתובת השרת
       const ctype = r.headers.get("content-type") || "application/octet-stream";
       const inline = /^(image\/(png|jpe?g|gif|webp|heic|heif|bmp)|audio\/|video\/|application\/pdf)/i.test(ctype);
-      return new Response(r.body, { headers: { ...cors, "content-type": ctype, "x-content-type-options": "nosniff", "content-disposition": (inline ? "inline" : "attachment") + "; filename*=UTF-8''" + encodeURIComponent(name), "cache-control": "no-store" } });
+      return new Response(r.body, { status:r.status, headers: { ...cors, "content-type": ctype, "x-content-type-options": "nosniff", "content-disposition": (inline ? "inline" : "attachment") + "; filename*=UTF-8''" + encodeURIComponent(name), "cache-control": "no-store" } });
+    }
+    if (op === "send" && body.uploadAction) {
+      if (!spaceOk(body.space)) return J({error:"שיחה לא תקינה"},400);
+      const size = Number(body.size);
+      if (!Number.isSafeInteger(size) || size < 1 || size > LARGE_UPLOAD) return J({error:"גודל קובץ לא תקין (עד 200 מגה)"},400);
+      if (body.uploadAction === "start") {
+        const name = cleanName(body.name) || "file";
+        const type = /^[\w.+-]+\/[\w.+-]+$/.test(body.type || "") ? body.type : "application/octet-stream";
+        const r = await fetch("https://chat.googleapis.com/resumable/upload/v1/" + body.space + "/attachments:upload?uploadType=resumable", {
+          method:"POST",headers:{Authorization:"Bearer " + await accessToken(env),"Content-Type":"application/json; charset=UTF-8","X-Upload-Content-Type":type,"X-Upload-Content-Length":String(size)},body:JSON.stringify({filename:name}),redirect:"manual"
+        });
+        const session = r.headers.get("location");
+        if (!r.ok || !googleUploadUrl(session)) return J({error:"גוגל לא פתחה העלאה (" + r.status + ")"},502);
+        return J({session,proof:await uploadProof(env,tok,body.space,size,session)});
+      }
+      if (body.uploadAction !== "chunk" || !googleUploadUrl(body.session) || body.proof !== await uploadProof(env,tok,body.space,size,body.session)) return J({error:"העלאה לא תקינה"},400);
+      const offset = Number(body.offset), data = String(body.data || "");
+      if (!Number.isSafeInteger(offset) || offset < 0 || offset >= size || offset % CHUNK || data.length > Math.ceil(CHUNK/3)*4 || !/^[A-Za-z0-9+/]+={0,2}$/.test(data)) return J({error:"חלק לא תקין"},400);
+      const bytes = b64bytes(data);
+      if (bytes.length !== Math.min(CHUNK,size-offset)) return J({error:"גודל חלק לא תקין"},400);
+      const r = await fetch(body.session,{method:"PUT",headers:{"Content-Range":"bytes " + offset + "-" + (offset+bytes.length-1) + "/" + size,"Content-Type":"application/octet-stream"},body:bytes,redirect:"manual"});
+      if (r.status === 308) {
+        const range = /bytes=0-(\d+)/.exec(r.headers.get("range") || "");
+        const received = range ? Number(range[1])+1 : 0;
+        if (received !== offset+bytes.length) return J({error:"החלק לא נשמר במלואו, נסה לשלוח שוב"},502);
+        return J({next:received});
+      }
+      const j = await r.json().catch(()=>({}));
+      const attachment = j.attachmentDataRef?.attachmentUploadToken || j.attachmentUploadToken;
+      if (!r.ok || !attachment || offset+bytes.length !== size) return J({error:"העלאת גוגל נכשלה (" + r.status + ")"},502);
+      return J({attachment,proof:await uploadProof(env,tok,body.space,attachment)});
     }
     if (op === "send") {
       const files = (Array.isArray(body.files) ? body.files : body.file ? [body.file] : []).filter((f) => f && typeof f === "object");
@@ -324,6 +368,7 @@ export async function chatSiteApi(req, env, url) {
         // קבצים מצורפים מגיעים כ-base64 בתוך ה-JSON (כך הם עוברים גם דרך הגשר)
         let total = 0;
         for (const f of files) {
+          if (f.attachment && f.proof === await uploadProof(env,tok,body.space,f.attachment)) continue;
           const data = String(f.data || "");
           if (!data || !/^[A-Za-z0-9+/]+=*$/.test(data)) return J({ error: "קובץ לא תקין" }, 400);
           total += data.length;
@@ -331,6 +376,7 @@ export async function chatSiteApi(req, env, url) {
         if (total > MAX_UPLOAD * 4 / 3 + 8 * files.length) return J({ error: "הקבצים גדולים מדי (עד 8 מגה יחד)" }, 413);
         msg.attachment = [];
         for (const f of files) {
+          if (f.attachment && f.proof === await uploadProof(env,tok,body.space,f.attachment)) { msg.attachment.push({attachmentDataRef:{attachmentUploadToken:f.attachment}}); continue; }
           const fname = String(f.name || "file").replace(/[\\/"\r\n\0]/g, "").slice(0, 150) || "file";
           const ftype = /^[\w.+-]+\/[\w.+-]+(;\s*codecs=[\w.,-]+)?$/.test(String(f.type || "")) ? String(f.type).split(";")[0] : "application/octet-stream";
           msg.attachment.push({ attachmentDataRef: { attachmentUploadToken: await uploadAttachment(env, body.space, b64bytes(String(f.data)), fname, ftype) } });
