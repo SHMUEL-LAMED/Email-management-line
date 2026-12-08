@@ -136,6 +136,12 @@ function googleUploadUrl(value) {
   try { const u = new URL(value); return u.protocol === "https:" && u.hostname === "chat.googleapis.com" && /^\/(?:resumable\/)?upload\/v1\//.test(u.pathname) && !u.username && !u.password && !u.port; } catch {return false;}
 }
 
+const B64_PART = 4 * 1024 * 1024;
+function toB64(bytes) {
+  let out = "";
+  for (let i = 0; i < bytes.length; i += 0x8000) out += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
+  return btoa(out);
+}
 const cleanName = (n) => String(n || "").replace(/[\r\n\0]/g, " ").trim().slice(0, 80);
 function b64bytes(b64) {
   const bin = atob(b64);
@@ -381,6 +387,17 @@ export async function chatSiteApi(req, env, url) {
       const r = await fetch(`${CHAT}media/${ref}?alt=media`, { headers: { Authorization: "Bearer " + tok2, ...(range ? {Range:range} : {}) } });
       if (r.status === 416 && range) return J({error:"סוף הקובץ"},416);
       if (!r.ok) return J({ error: "לא הצלחתי להוריד את הקובץ" }, 502);
+      // מצב טקסט (b64=1): נטפרי חוסם קבצי וידאו ושמע שמגיעים מהרשת, אבל מעביר טקסט.
+      // החלק נשלח כ-JSON עם base64, והדפדפן בונה ממנו את הקובץ בעצמו
+      if (url.searchParams.get("b64") === "1") {
+        const m = range.match(/^bytes=(\d+)-(\d+)$/);
+        if (!m || +m[2] - +m[1] >= B64_PART) return J({ error: "טווח לא תקין" }, 400);
+        let bytes = new Uint8Array(await r.arrayBuffer()), total = 0, start = +m[1];
+        const cr = /\/(\d+)$/.exec(r.headers.get("content-range") || "");
+        if (r.status === 206 && cr) total = +cr[1];
+        else { total = bytes.length; if (start >= total) return J({ error: "סוף הקובץ" }, 416); bytes = bytes.subarray(start, Math.min(total, +m[2] + 1)); }
+        return J({ data: toB64(bytes), start, size: bytes.length, total, type: (r.headers.get("content-type") || "").split(";")[0] });
+      }
       // תמונות, שמע, וידאו ו-PDF נפתחים בדפדפן; כל סוג אחר (למשל HTML) יורד כקובץ, כדי שלא ירוץ כדף על כתובת השרת
       const ctype = r.headers.get("content-type") || "application/octet-stream";
       const inline = /^(image\/(png|jpe?g|gif|webp|heic|heif|bmp)|audio\/|video\/|application\/pdf)/i.test(ctype);
