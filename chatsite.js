@@ -77,6 +77,22 @@ async function userName(env, userRes) {
   if (n) await env.KV.put("name:" + id, n, { expirationTtl: 7 * 86400 });
   return n || "משתתף";
 }
+// תמונת פרופיל של משתמש (מ-People API), נשמרת ל-7 ימים; "-" = אין תמונה
+async function userPhoto(env, userRes) {
+  const id = String(userRes || "").replace(/^users\//, "");
+  if (!/^\d{5,30}$/.test(id)) return "";
+  const c = await env.KV.get("photo:" + id);
+  if (c) return c === "-" ? "" : c;
+  let url = "";
+  try {
+    const j = await gapi(env, `${PEOPLE}people/${id}?personFields=photos`);
+    const ph = (j.photos || []).find((x) => x.url && !x.default);
+    if (ph && /^https:\/\/[\w.-]+\.googleusercontent\.com\//.test(ph.url)) url = ph.url.replace(/=s\d+(-[\w-]+)?$/, "");
+  } catch {}
+  await env.KV.put("photo:" + id, url || "-", { expirationTtl: 7 * 86400 });
+  return url;
+}
+const iconOk = (v) => /^e:[0-9a-f_]{2,40}$/.test(v) || /^https:\/\/(lh\d\.googleusercontent\.com|www\.gstatic\.com|fonts\.gstatic\.com)\/[\w\/.~%-]{5,400}$/.test(v);
 const isDM = (s) => s.spaceType === "DIRECT_MESSAGE" || s.type === "DM";
 async function memberList(env, space) {
   const out = [];
@@ -300,20 +316,23 @@ export async function chatSiteApi(req, env, url) {
 
     if (op === "spaces") {
       const me = await myUserId(env);
-      const [mute, pins] = await Promise.all([kvJson(env, "mute", []), kvJson(env, "cs:pins", [])]);
+      const [mute, pins, icons] = await Promise.all([kvJson(env, "mute", []), kvJson(env, "cs:pins", []), kvJson(env, "cs:icons", {})]);
       // תצוגה מקדימה של ההודעה האחרונה נשמרת ב-KV ומתחדשת רק לשיחה שהשתנתה, ולא יותר מכמה בכל בקשה
       let budget = 8;
       const j = await gapi(env, `${CHAT}spaces?pageSize=1000`);
       const spaces = (j.spaces || []).sort((a, b) => String(b.lastActiveTime || "").localeCompare(String(a.lastActiveTime || ""))).slice(0, 40);
       const list = await Promise.all(spaces.map(async (s) => {
-        let title = s.displayName || "";
+        let title = s.displayName || "", photo = "";
         if (isDM(s)) {
-          const ck = "cs:title:" + s.name;
+          const ck = "cs:title:" + s.name, pk = "cs:peer:" + s.name;
           title = (await env.KV.get(ck)) || "";
-          if (!title) {
-            title = Object.entries(await members(env, s.name)).find(([u]) => u !== "users/" + me)?.[1] || "";
-            if (title) await env.KV.put(ck, title, { expirationTtl: 7 * 86400 });
+          let peer = (await env.KV.get(pk)) || "";
+          if (!title || !peer) {
+            const other = Object.entries(await members(env, s.name)).find(([u]) => u !== "users/" + me);
+            if (!title) { title = other?.[1] || ""; if (title) await env.KV.put(ck, title, { expirationTtl: 7 * 86400 }); }
+            if (!peer && other?.[0]) { peer = other[0]; await env.KV.put(pk, peer, { expirationTtl: 30 * 86400 }); }
           }
+          photo = peer ? await userPhoto(env, peer) : "";
         }
         const [lr, cached] = await Promise.all([readState(env, s.name), kvJson(env, "cs:prev:" + s.name, null)]);
         let prev = cached;
@@ -329,6 +348,7 @@ export async function chatSiteApi(req, env, url) {
           space: s.name, dm: isDM(s), title: title || (isDM(s) ? "איש קשר" : "קבוצה בלי שם"), last: s.lastActiveTime || "",
           unread: !!(s.lastActiveTime && s.lastActiveTime > lr), muted: mute.includes(s.name), pinned: pins.includes(s.name),
           preview: prev?.text || "", previewWho: prev?.who || "",
+          photo, icon: icons[s.name.replace("spaces/", "")] || "",
         };
       }));
       return J({ spaces: list });
@@ -354,6 +374,8 @@ export async function chatSiteApi(req, env, url) {
       const msgs = [];
       const byName = Object.fromEntries(raw.map((m) => [m.name, m]));
       const nameOf = async (u) => names[u] || (await userName(env, u));
+      const photos = new Map();
+      const photoOf = (u) => { if (!photos.has(u)) photos.set(u, userPhoto(env, u)); return photos.get(u); };
       for (const m of raw) {
         if (op === "messages" && m.threadReply) continue;
         const u = m.sender?.name || "";
@@ -363,7 +385,7 @@ export async function chatSiteApi(req, env, url) {
         const qn = m.quotedMessageMetadata?.name || "";
         const qm = qn ? byName[qn] : null;
         msgs.push({
-          id: m.name || "", mine: u === "users/" + me, who: await nameOf(u),
+          id: m.name || "", mine: u === "users/" + me, who: await nameOf(u), photo: await photoOf(u),
           text, fmt: fmt && fmt !== text ? fmt : "", at: m.createTime || "", upd: m.lastUpdateTime || m.createTime || "",
           toMe: (m.annotations || []).some((a) => a.type === "USER_MENTION" && (a.userMention?.user?.name === "users/" + me || a.userMention?.type === "ALL" || a.userMention?.user?.name === "users/all")),
           quote: qn ? { id: qn, text: qm ? snippet(qm) : "", who: qm ? await nameOf(qm.sender?.name || "") : "" } : null,
@@ -655,7 +677,8 @@ export async function chatSiteApi(req, env, url) {
         let st = { state: "" }, title = "", members = 0;
         try { const sp = await gapi(env, `${CHAT}${space}`); title = sp.displayName || ""; members = sp.membershipCount?.joinedDirectHumanUserCount || 0; } catch {}
         try { st = await myMembership(env, space); } catch {}
-        if (st.state === "JOINED" || (mine.has(space) && st.state !== "INVITED")) return;
+        // רק הזמנה שגוגל עדיין מחשיבה כפתוחה (INVITED); הזמנה שפגה או בוטלה לא מוצגת, כמו בגוגל צ'אט
+        if (st.state !== "INVITED") return;
         out.push({ space, title: title || x.subject.replace(/^.*?["“„](.+?)["”].*$/, "$1") || "מרחב", from: x.from, at: x.at, state: st.state || "UNKNOWN", members });
       }));
       out.sort((a, b) => String(b.at).localeCompare(String(a.at)));
@@ -672,6 +695,16 @@ export async function chatSiteApi(req, env, url) {
       hidden.push(body.space);
       await env.KV.put("cs:hidinv", JSON.stringify(hidden.slice(-100)));
       return J({ ok: true, removed });
+    }
+    if (op === "icons") {
+      // סמלי המרחבים (אמוג'י או תמונה) כמו שהם מופיעים בגוגל צ'אט; גוגל לא נותנת אותם דרך ה-API
+      const cur = await kvJson(env, "cs:icons", {});
+      if (req.method !== "POST") return J({ icons: cur });
+      const add = body.icons && typeof body.icons === "object" ? body.icons : {};
+      let n = 0;
+      for (const [k, v] of Object.entries(add)) if (spaceIdOk(k) && typeof v === "string" && iconOk(v) && n < 300) { cur[k] = v; n++; }
+      await env.KV.put("cs:icons", JSON.stringify(cur));
+      return J({ ok: true, saved: n, total: Object.keys(cur).length });
     }
     if (op === "summary") {
       if (!spaceOk(body.space)) return J({ error: "שיחה לא תקינה" }, 400);
