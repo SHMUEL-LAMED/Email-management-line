@@ -74,8 +74,37 @@ async function userName(env, userRes) {
     const j = await gapi(env, `${PEOPLE}people/${id}?personFields=names,emailAddresses`);
     n = j.names?.[0]?.displayName || j.emailAddresses?.[0]?.value?.split("@")[0] || "";
   } catch {}
+  if (!n) n = (await nameDir(env))[id] || "";
   if (n) await env.KV.put("name:" + id, n, { expirationTtl: 7 * 86400 });
   return n || "משתתף";
+}
+// מדריך שמות: אנשי הקשר ו"אנשי קשר אחרים" (מי שהתכתבת איתו), לפי מספר הפרופיל בגוגל, כדי להחליף את "משתתף" בשם אמיתי
+let dirMem = null, dirAt = 0;
+async function nameDir(env) {
+  if (dirMem && Date.now() - dirAt < 3600e3) return dirMem;
+  dirAt = Date.now();
+  const c = await env.KV.get("cs:namedir");
+  if (c) return (dirMem = JSON.parse(c));
+  const dir = {};
+  const add = (p) => {
+    const nm = p.names?.[0]?.displayName || p.emailAddresses?.[0]?.value?.split("@")[0] || "";
+    if (!nm) return;
+    for (const src of p.metadata?.sources || []) if (src.type === "PROFILE" && /^\d{5,30}$/.test(src.id || "")) dir[src.id] = dir[src.id] || nm;
+  };
+  const pages = async (base, key) => {
+    let tok = "";
+    for (let i = 0; i < 10; i++) {
+      const j = await gapi(env, base + (tok ? "&pageToken=" + encodeURIComponent(tok) : "")).catch(() => ({}));
+      for (const p of j[key] || []) add(p);
+      tok = j.nextPageToken; if (!tok) break;
+    }
+  };
+  await Promise.all([
+    pages(`${PEOPLE}otherContacts?pageSize=1000&readMask=names,emailAddresses,metadata&sources=READ_SOURCE_TYPE_PROFILE&sources=READ_SOURCE_TYPE_CONTACT`, "otherContacts"),
+    pages(`${PEOPLE}people/me/connections?pageSize=1000&personFields=names,emailAddresses,metadata`, "connections"),
+  ]);
+  await env.KV.put("cs:namedir", JSON.stringify(dir), { expirationTtl: Object.keys(dir).length ? 86400 : 3600 });
+  return (dirMem = dir);
 }
 // תמונת פרופיל של משתמש (מ-People API), נשמרת ל-7 ימים; "-" = אין תמונה
 async function userPhoto(env, userRes) {
@@ -336,7 +365,7 @@ export async function chatSiteApi(req, env, url) {
         }
         const [lr, cached] = await Promise.all([readState(env, s.name), kvJson(env, "cs:prev:" + s.name, null)]);
         let prev = cached;
-        if (s.lastActiveTime && (!prev || prev.t !== s.lastActiveTime) && budget-- > 0) {
+        if (s.lastActiveTime && (!prev || prev.t !== s.lastActiveTime || prev.who === "משתתף") && budget-- > 0) {
           try {
             const m = (await lastMessages(env, s.name, 1)).at(-1);
             const u = m?.sender?.name || "";
