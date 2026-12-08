@@ -245,11 +245,11 @@ async function inviteMails(env) {
     const h = Object.fromEntries((full.payload?.headers || []).map((x) => [String(x.name).toLowerCase(), x.value]));
     const subj = String(h.subject || "");
     // רק מיילים של הזמנה (עברית או אנגלית)
-    if (!/הזמנ|הזמין|invit|added you/i.test(subj + " " + (full.snippet || ""))) continue;
+    if (!/הוזמנ|הזמנ|הזמין|invit|added you/i.test(subj + " " + (full.snippet || ""))) continue;
     const text = mailText(full.payload).join("\n");
     for (const x of text.matchAll(SPACE_LINK)) {
       const id = x[1];
-      if (!found.has(id)) found.set(id, { id, subject: subj.slice(0, 160), from: String(h.from || "").replace(/<[^>]*>/g, "").replace(/"/g, "").trim().slice(0, 80), at: full.internalDate ? new Date(+full.internalDate).toISOString() : "" });
+      if (!found.has(id)) found.set(id, { id, subject: subj.slice(0, 160), from: String(h.from || "").replace(/<[^>]*>/g, "").replace(/"/g, "").replace(/\s*\((via )?Google Chat\)\s*/i, "").trim().slice(0, 80), at: full.internalDate ? new Date(+full.internalDate).toISOString() : "" });
     }
   }
   return [...found.values()].slice(0, 15);
