@@ -197,6 +197,65 @@ async function summarize(env, text) {
   return String(r?.response ?? r?.result?.response ?? "").trim() || "לא ניתן לסכם כרגע.";
 }
 
+
+// ---- הצטרפות למרחבים, עיון במרחבים והזמנות (כמו בגוגל צ'אט)
+// משתמש בהרשאות שכבר קיימות: chat.spaces.readonly (חיפוש), chat.memberships (הצטרפות), gmail.modify (מיילי ההזמנה)
+const GMAIL = "https://gmail.googleapis.com/gmail/v1/users/me/";
+const spaceIdOk = (id) => /^[\w-]{6,40}$/.test(String(id || ""));
+async function joinedNames(env) {
+  const out = new Set(), list = [];
+  let page = "";
+  for (let i = 0; i < 5; i++) {
+    const j = await gapi(env, `${CHAT}spaces?pageSize=1000&fields=${encodeURIComponent("spaces(name,displayName,spaceType),nextPageToken")}${page ? "&pageToken=" + encodeURIComponent(page) : ""}`);
+    for (const s of j.spaces || []) out.add(s.name);
+    list.push(...(j.spaces || []));
+    if (!j.nextPageToken) break;
+    page = j.nextPageToken;
+  }
+  return { names: out, list };
+}
+// החברות שלי במרחב: מחזיר את מצב החברות (JOINED / INVITED) או "" אם לא חבר
+async function myMembership(env, space) {
+  const me = await myUserId(env);
+  for (const id of [me && "users/" + me, me, env.BUSINESS_EMAIL].filter(Boolean)) {
+    try {
+      const m = await gapi(env, `${CHAT}${space}/members/${encodeURIComponent(id).replace(/%2F/g, "/")}`);
+      if (m?.name) return { name: m.name, state: m.state || "JOINED" };
+    } catch (e) { if (e.status !== 404 && e.status !== 400) throw e; }
+  }
+  return { name: "", state: "" };
+}
+function b64text(d) {
+  try { return new TextDecoder().decode(Uint8Array.from(atob(String(d || "").replace(/-/g, "+").replace(/_/g, "/")), (c) => c.charCodeAt(0))); } catch { return ""; }
+}
+function mailText(part, out = []) {
+  if (!part) return out;
+  if (part.body?.data && /text\/(plain|html)/.test(part.mimeType || "")) out.push(b64text(part.body.data));
+  for (const p of part.parts || []) mailText(p, out);
+  return out;
+}
+const SPACE_LINK = /(?:chat\/space\/|\/room\/|chat\.google\.com\/[^"'\s]*?space\/|spaces\/)([A-Za-z0-9_-]{9,20})\b/g;
+async function inviteMails(env) {
+  const q = 'from:(chat-noreply@google.com) newer_than:120d';
+  const j = await gapi(env, `${GMAIL}messages?maxResults=25&q=${encodeURIComponent(q)}`);
+  const found = new Map();
+  for (const m of (j.messages || []).slice(0, 25)) {
+    let full;
+    try { full = await gapi(env, `${GMAIL}messages/${m.id}?format=full`); } catch { continue; }
+    const h = Object.fromEntries((full.payload?.headers || []).map((x) => [String(x.name).toLowerCase(), x.value]));
+    const subj = String(h.subject || "");
+    // רק מיילים של הזמנה (עברית או אנגלית)
+    if (!/הזמנ|הזמין|invit|added you/i.test(subj + " " + (full.snippet || ""))) continue;
+    const text = mailText(full.payload).join("\n");
+    for (const x of text.matchAll(SPACE_LINK)) {
+      const id = x[1];
+      if (!found.has(id)) found.set(id, { id, subject: subj.slice(0, 160), from: String(h.from || "").replace(/<[^>]*>/g, "").replace(/"/g, "").trim().slice(0, 80), at: full.internalDate ? new Date(+full.internalDate).toISOString() : "" });
+    }
+  }
+  return [...found.values()].slice(0, 15);
+}
+const gerr = (e) => String(e?.message || e || "").replace(/^google \d+: /, "").slice(0, 200);
+
 export async function chatSiteApi(req, env, url) {
   const origin = req.headers.get("origin") || "";
   const cors = {
@@ -530,6 +589,72 @@ export async function chatSiteApi(req, env, url) {
       if (body.on) mute.push(body.space);
       await env.KV.put("mute", JSON.stringify(mute));
       return J({ ok: true, muted: !!body.on });
+    }
+    if (op === "browse") {
+      // עיון במרחבים: חיפוש לפי שם, כמו "עיון במרחבים" בגוגל צ'אט, וגם שיחות שאני כבר חבר בהן (כל השיחות, לא רק 40 האחרונות)
+      const q = String(url.searchParams.get("q") || "").replace(/["\\\r\n]/g, " ").trim().slice(0, 60);
+      if (!q) return J({ results: [], joined: [] });
+      const { names: mine, list: all } = await joinedNames(env);
+      const low = q.toLowerCase();
+      const joined = all.filter((s) => s.spaceType === "SPACE" && String(s.displayName || "").toLowerCase().includes(low)).slice(0, 30).map((s) => ({ space: s.name, title: s.displayName, dm: false }));
+      let results = [], note = "";
+      try {
+        const query = `spaceType = "SPACE" AND displayName:"${q}"`;
+        const j = await gapi(env, `${CHAT}spaces:search?pageSize=50&orderBy=${encodeURIComponent("createTime desc")}&query=${encodeURIComponent(query)}`);
+        results = (j.spaces || []).map((s) => ({
+          space: s.name, title: s.displayName || "מרחב", joined: mine.has(s.name),
+          members: s.membershipCount?.joinedDirectHumanUserCount || 0, external: !!s.externalUserAllowed,
+          about: String(s.spaceDetails?.description || "").slice(0, 150),
+        }));
+      } catch (e) { note = gerr(e); }
+      return J({ results, joined, note });
+    }
+    if (op === "join") {
+      // הצטרפות למרחב (או אישור הזמנה): יצירת חברות לעצמי
+      if (!spaceOk(body.space)) return J({ error: "מרחב לא תקין" }, 400);
+      const me = await myUserId(env);
+      if (!me) return J({ error: "לא הצלחתי לזהות את החשבון" }, 502);
+      const before = await myMembership(env, body.space).catch(() => ({ state: "" }));
+      if (before.state === "JOINED") return J({ ok: true, state: "JOINED" });
+      try {
+        const m = await gapi(env, `${CHAT}${body.space}/members`, { body: { member: { name: "users/" + me, type: "HUMAN" } } });
+        await logEvent(env, "הצטרפות למרחב בצאט מהאתר");
+        await env.KV.delete("cs:invcache");
+        return J({ ok: true, state: m.state || "JOINED" });
+      } catch (e) {
+        return J({ error: "גוגל לא אישר את ההצטרפות: " + gerr(e) }, e.status && e.status < 500 ? 400 : 502);
+      }
+    }
+    if (op === "invites") {
+      // הזמנות למרחבים: גוגל לא נותן רשימת הזמנות, לכן לוקחים את מיילי ההזמנה מ-Gmail ובודקים כל מרחב
+      const hidden = await kvJson(env, "cs:hidinv", []);
+      if (!url.searchParams.get("force")) { const c = await kvJson(env, "cs:invcache", null); if (c) return J({ invites: c.filter((x) => !hidden.includes(x.space)) }); }
+      const mails = (await inviteMails(env)).filter((x) => !hidden.includes("spaces/" + x.id));
+      const { names: mine } = await joinedNames(env);
+      const out = [];
+      await Promise.all(mails.map(async (x) => {
+        const space = "spaces/" + x.id;
+        if (!spaceIdOk(x.id)) return;
+        let st = { state: "" }, title = "", members = 0;
+        try { const sp = await gapi(env, `${CHAT}${space}`); title = sp.displayName || ""; members = sp.membershipCount?.joinedDirectHumanUserCount || 0; } catch {}
+        try { st = await myMembership(env, space); } catch {}
+        if (st.state === "JOINED" || (mine.has(space) && st.state !== "INVITED")) return;
+        out.push({ space, title: title || x.subject.replace(/^.*?["“„](.+?)["”].*$/, "$1") || "מרחב", from: x.from, at: x.at, state: st.state || "UNKNOWN", members });
+      }));
+      out.sort((a, b) => String(b.at).localeCompare(String(a.at)));
+      await env.KV.put("cs:invcache", JSON.stringify(out), { expirationTtl: 300 });
+      return J({ invites: out });
+    }
+    if (op === "decline") {
+      // דחיית הזמנה: מחיקת ההזמנה בגוגל אם אפשר, ובכל מקרה הסתרה מהרשימה
+      if (!spaceOk(body.space)) return J({ error: "מרחב לא תקין" }, 400);
+      let removed = false;
+      try { const m = await myMembership(env, body.space); if (m.name && m.state === "INVITED") { await gapi(env, CHAT + m.name, { method: "DELETE" }); removed = true; } } catch {}
+      await env.KV.delete("cs:invcache");
+      const hidden = (await kvJson(env, "cs:hidinv", [])).filter((x) => x !== body.space);
+      hidden.push(body.space);
+      await env.KV.put("cs:hidinv", JSON.stringify(hidden.slice(-100)));
+      return J({ ok: true, removed });
     }
     if (op === "summary") {
       if (!spaceOk(body.space)) return J({ error: "שיחה לא תקינה" }, 400);
