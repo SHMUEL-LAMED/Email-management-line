@@ -23,7 +23,7 @@ globalThis.fetch = async (input, init = {}) => {
     { name: "spaces/DMSPACE1234", spaceType: "DIRECT_MESSAGE" },
   ] });
   if (url.includes("gmail.googleapis.com") && url.includes("messages?")) return json({ messages: [{ id: "m1" }, { id: "m2" }, { id: "m3" }] });
-  if (url.includes("gmail.googleapis.com") && url.includes("messages/m1")) return json({ internalDate: "1765000000000", snippet: "", payload: { headers: [{ name: "Subject", value: "דוד הזמין אותך להצטרף אל \"שיעור ערב\"" }, { name: "From", value: "\"Google Chat\" <chat-noreply@google.com>" }], mimeType: "multipart/alternative", parts: [{ mimeType: "text/html", body: { data: b64('<a href="https://mail.google.com/chat/u/0/#chat/space/INVITEDSP01">הצטרפות</a>') } }] } });
+  if (url.includes("gmail.googleapis.com") && url.includes("messages/m1")) return json({ internalDate: "1765000000000", snippet: "", payload: { headers: [{ name: "Subject", value: "הוזמנת למרחב המשותף \"שיעור ערב\"" }, { name: "From", value: "\"דוד כהן (via Google Chat)\" <chat-noreply@google.com>" }], mimeType: "multipart/alternative", parts: [{ mimeType: "text/html", body: { data: b64('<a href=https://chat.google.com/preview/room/INVITEDSP01?cls=12&amp;cet=1 target=_blank>הצטרפות לשיחה</a>') } }] } });
   if (url.includes("gmail.googleapis.com") && url.includes("messages/m2")) return json({ internalDate: "1764000000000", snippet: "", payload: { headers: [{ name: "Subject", value: "הודעה חדשה ב-צוות הפרויקט" }], mimeType: "text/plain", body: { data: b64("https://chat.google.com/room/JOINEDSPACE1") } } });
   if (url.includes("gmail.googleapis.com") && url.includes("messages/m3")) return json({ internalDate: "1763000000000", snippet: "invited you", payload: { headers: [{ name: "Subject", value: "Sara invited you to Book club" }], mimeType: "text/plain", body: { data: b64("open https://chat.google.com/room/JOINEDSPACE1 now") } } });
   if (/\/v1\/spaces\/INVITEDSP01\/members\/users\/1$/.test(url) && method === "GET") return json({ name: "spaces/INVITEDSP01/members/1", state: joined.length ? "JOINED" : "INVITED" });
@@ -61,7 +61,7 @@ assert((await call("browse", null, T, "?q=")).j.results.length === 0, "חיפו�
 
 const inv = await call("invites", null, T, "?force=1");
 assert(inv.status === 200 && inv.j.invites.length === 1, "הזמנות: רק מרחב שהוזמנתי ועוד לא הצטרפתי");
-assert(inv.j.invites[0].space === "spaces/INVITEDSP01" && inv.j.invites[0].title === "שיעור ערב" && inv.j.invites[0].state === "INVITED" && inv.j.invites[0].members === 12 && inv.j.invites[0].from === "Google Chat", "פרטי ההזמנה: שם, מצב, מספר חברים ושולח");
+assert(inv.j.invites[0].space === "spaces/INVITEDSP01" && inv.j.invites[0].title === "שיעור ערב" && inv.j.invites[0].state === "INVITED" && inv.j.invites[0].members === 12 && inv.j.invites[0].from === "דוד כהן", "פרטי ההזמנה: שם, מצב, מספר חברים ושולח");
 
 const jn = await call("join", { space: "spaces/INVITEDSP01" }, T);
 assert(jn.j.ok && joined[0] === "spaces/INVITEDSP01/members users/1", "אישור הזמנה = הצטרפות עם החשבון שלי");
