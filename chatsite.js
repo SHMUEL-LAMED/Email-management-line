@@ -148,11 +148,29 @@ async function namedMembers(env, space) {
   await Promise.all(list.map(async (m) => { if (!m.name) m.name = await userName(env, m.uid); }));
   return list;
 }
-// חברי המרחב עם תמונת פרופיל, לחלונית המשתתפים (כמו בגוגל צ'אט)
+// פרטי אדם לכרטיס הפרופיל ולטבלת המשתתפים: שם, מייל ותמונה (נשמר לשבוע; תקלה זמנית לא נשמרת)
+async function userInfo(env, userRes) {
+  const id = String(userRes || "").replace(/^users\//, "");
+  if (!/^\d{5,30}$/.test(id)) return { name: "", email: "", photo: "" };
+  const c = await env.KV.get("pinfo:" + id);
+  if (c) return JSON.parse(c);
+  let j;
+  try { j = await gapi(env, `${PEOPLE}people/${id}?personFields=names,emailAddresses,photos`); }
+  catch { return { name: "", email: "", photo: await userPhoto(env, userRes).catch(() => "") }; }
+  const ph = (j.photos || []).find((x) => x.url && !x.default);
+  const out = {
+    name: j.names?.[0]?.displayName || "",
+    email: (j.emailAddresses || []).map((e) => String(e.value || "").toLowerCase()).find(emailOk) || "",
+    photo: ph && /^https:\/\/[\w.-]+\.googleusercontent\.com\//.test(ph.url) ? ph.url.replace(/=s\d+(-[\w-]+)?$/, "") : "",
+  };
+  await env.KV.put("pinfo:" + id, JSON.stringify(out), { expirationTtl: 7 * 86400 });
+  return out;
+}
+// חברי המרחב עם תמונת פרופיל ומייל, לחלונית ולטבלת המשתתפים (כמו בגוגל צ'אט)
 async function membersWithPhotos(env, space) {
   const list = await namedMembers(env, space);
   // לא יותר מ-4 בקשות בבת אחת, כדי לא להיחסם בגוגל במרחב גדול
-  for (let i = 0; i < list.length; i += 4) await Promise.all(list.slice(i, i + 4).map(async (m) => { m.photo = await userPhoto(env, m.uid).catch(() => ""); }));
+  for (let i = 0; i < list.length; i += 4) await Promise.all(list.slice(i, i + 4).map(async (m) => { const u = await userInfo(env, m.uid).catch(() => ({})); m.photo = u.photo || ""; m.email = u.email || ""; }));
   return list;
 }
 const snippet = (m) => String(m?.text || "").replace(/\s+/g, " ").trim().slice(0, 90) || (m?.attachment?.length ? "📎 " + (m.attachment[0].contentName || "קובץ") : "");
@@ -424,7 +442,7 @@ export async function chatSiteApi(req, env, url) {
         const qn = m.quotedMessageMetadata?.name || "";
         const qm = qn ? byName[qn] : null;
         msgs.push({
-          id: m.name || "", mine: u === "users/" + me, who: await nameOf(u), photo: await photoOf(u),
+          id: m.name || "", mine: u === "users/" + me, who: await nameOf(u), photo: await photoOf(u), uid: /^users\/\d{5,30}$/.test(u || "") ? u : "",
           text, fmt: fmt && fmt !== text ? fmt : "", at: m.createTime || "", upd: m.lastUpdateTime || m.createTime || "",
           toMe: (m.annotations || []).some((a) => a.type === "USER_MENTION" && (a.userMention?.user?.name === "users/" + me || a.userMention?.type === "ALL" || a.userMention?.user?.name === "users/all")),
           quote: qn ? { id: qn, text: qm ? snippet(qm) : "", who: qm ? await nameOf(qm.sender?.name || "") : "" } : null,
@@ -673,6 +691,27 @@ export async function chatSiteApi(req, env, url) {
       }
       return J({ reactors: Object.entries(by).map(([e, who]) => ({ e, who })) });
     }
+    if (op === "group" && (body.kind || body.description || body.external !== undefined)) {
+      // מרחב חדש כמו בחלון "יצירת מרחב חדש" של גוגל: שם, תיאור, שיתוף פעולה או הודעות, גישה למי שמחוץ לארגון
+      const name = cleanName(body.name);
+      const emails = [...new Set((Array.isArray(body.emails) ? body.emails : []).map((e) => String(e || "").trim().toLowerCase()))];
+      if (!name) return J({ error: "חסר שם למרחב" }, 400);
+      if (emails.length > 20 || !emails.every(emailOk)) return J({ error: "רשימת החברים לא תקינה" }, 400);
+      const description = String(body.description || "").replace(/\0/g, "").trim().slice(0, 150);
+      const space = { spaceType: "SPACE", displayName: name, externalUserAllowed: !!body.external };
+      if (description) space.spaceDetails = { description };
+      let sp;
+      try { sp = await gapi(env, `${CHAT}spaces`, { body: { ...space, predefinedPermissionSettings: body.kind === "announce" ? "ANNOUNCEMENT_SPACE" : "COLLABORATION_SPACE" } }); }
+      catch (e) { if (e.status !== 400) throw e; sp = await gapi(env, `${CHAT}spaces`, { body: space }); }
+      if (!spaceOk(sp.name)) return J({ error: "לא הצלחתי ליצור מרחב" }, 502);
+      const failed = [];
+      for (const e of emails) {
+        try { await gapi(env, `${CHAT}${sp.name}/members`, { body: { member: { name: "users/" + e, type: "HUMAN" } } }); }
+        catch { failed.push(e); }
+      }
+      await logEvent(env, "נוצר מרחב צאט חדש מהאתר: " + name);
+      return J({ space: sp.name, title: sp.displayName || name, dm: false, failed });
+    }
     if (op === "group") {
       // קבוצה חדשה עם שם וחברים
       const name = cleanName(body.name);
@@ -702,6 +741,45 @@ export async function chatSiteApi(req, env, url) {
       await gapi(env, CHAT + mid, { method: "DELETE" });
       await logEvent(env, op === "leave" ? "יציאה מקבוצת צאט מהאתר" : "הוסר חבר מקבוצת צאט מהאתר");
       return J({ ok: true });
+    }
+    if (op === "spaceinfo") {
+      // פרטי המרחב לדף "פרטי המרחב המשותף"
+      const space = url.searchParams.get("space");
+      if (!spaceOk(space)) return J({ error: "שיחה לא תקינה" }, 400);
+      const s = await gapi(env, CHAT + space);
+      return J({
+        title: s.displayName || "", description: s.spaceDetails?.description || "", guidelines: s.spaceDetails?.guidelines || "",
+        history: s.spaceHistoryState === "HISTORY_OFF" ? "off" : "on", ext: !!s.externalUserAllowed, created: s.createTime || "",
+        members: s.membershipCount?.joinedDirectHumanUserCount || 0, dm: s.spaceType === "DIRECT_MESSAGE",
+      });
+    }
+    if (op === "spaceset") {
+      // שינוי תיאור, הנחיות או מצב ההיסטוריה של המרחב
+      if (!spaceOk(body.space)) return J({ error: "שיחה לא תקינה" }, 400);
+      const mask = [], patch = {};
+      if (body.description !== undefined || body.guidelines !== undefined) {
+        patch.spaceDetails = { description: String(body.description || "").replace(/\0/g, "").slice(0, 150), guidelines: String(body.guidelines || "").replace(/\0/g, "").slice(0, 5000) };
+        mask.push("spaceDetails");
+      }
+      if (body.history === "on" || body.history === "off") { patch.spaceHistoryState = body.history === "off" ? "HISTORY_OFF" : "HISTORY_ON"; mask.push("spaceHistoryState"); }
+      if (!mask.length) return J({ error: "אין מה לשנות" }, 400);
+      const s = await gapi(env, `${CHAT}${body.space}?updateMask=${mask.join(",")}`, { method: "PATCH", body: patch });
+      return J({ ok: true, description: s.spaceDetails?.description || "", guidelines: s.spaceDetails?.guidelines || "", history: s.spaceHistoryState === "HISTORY_OFF" ? "off" : "on" });
+    }
+    if (op === "setrole") {
+      // הפיכת חבר למנהל המרחב, או ביטול הניהול
+      const mid = String(body.mid || "");
+      if (!spaceOk(body.space) || !mid.startsWith(body.space + "/members/") || !/^spaces\/[\w-]+\/members\/[\w.@-]+$/.test(mid)) return J({ error: "חבר לא תקין" }, 400);
+      await gapi(env, `${CHAT}${mid}?updateMask=role`, { method: "PATCH", body: { role: body.manager ? "ROLE_MANAGER" : "ROLE_MEMBER" } });
+      await logEvent(env, body.manager ? "חבר הפך למנהל במרחב צאט מהאתר" : "בוטל ניהול של חבר במרחב צאט מהאתר");
+      return J({ ok: true });
+    }
+    if (op === "person") {
+      // כרטיס פרופיל: שם, מייל ותמונה
+      const uid = String(url.searchParams.get("uid") || "");
+      if (!/^users\/\d{5,30}$/.test(uid)) return J({ error: "אדם לא תקין" }, 400);
+      const u = await userInfo(env, uid);
+      return J({ name: u.name || (await userName(env, uid)), email: u.email, photo: u.photo });
     }
     if (op === "rename") {
       const name = cleanName(body.name);

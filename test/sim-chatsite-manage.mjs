@@ -1,0 +1,48 @@
+// סימולציה: יצירת מרחב עם אפשרויות, פרטי מרחב, היסטוריה, תפקידים וכרטיס פרופיל
+import worker from "../entry.js";
+const kv = new Map([["g:refresh", "rt"], ["g:me", "1"]]);
+const KV = { get: async (k) => kv.get(k) ?? null, put: async (k, v) => { kv.set(k, String(v)); }, delete: async (k) => { kv.delete(k); } };
+const env = { KV, PIN: "1234", BRIDGE_KEY: "bk" };
+const calls = [];
+const json = (o, status = 200) => new Response(JSON.stringify(o), { status, headers: { "content-type": "application/json" } });
+globalThis.fetch = async (input, init = {}) => {
+  const url = String(input instanceof Request ? input.url : input), method = init.method || "GET";
+  let body = null; try { body = init.body ? JSON.parse(init.body) : null; } catch {}
+  if (url.includes("oauth2")) return json({ access_token: "at", expires_in: 3600 });
+  calls.push([method, url.replace(/^https:\/\/[^/]+\//, ""), body]);
+  if (url.includes("people/55555?personFields=names,emailAddresses,photos")) return json({ names: [{ displayName: "יוסי כהן" }], emailAddresses: [{ value: "Yossi@Example.com" }], photos: [{ url: "https://lh3.googleusercontent.com/a/xyz=s100" }] });
+  if (url.includes("people.googleapis.com")) return json({}, 404);
+  if (url.endsWith("/v1/spaces") && method === "POST") return json({ name: "spaces/NEW1", displayName: body.displayName });
+  if (url.includes("spaces/NEW1/members") && method === "POST") return body.member.name === "users/bad@x.com" ? json({ error: { message: "no" } }, 403) : json({ name: "spaces/NEW1/members/1" });
+  if (url.includes("spaces/AAA1?updateMask=") && method === "PATCH") return json({ name: "spaces/AAA1", spaceDetails: body.spaceDetails || { description: "ישן" }, spaceHistoryState: body.spaceHistoryState || "HISTORY_ON" });
+  if (url.includes("/members/9?updateMask=role") && method === "PATCH") return json({ name: "spaces/AAA1/members/9", role: body.role });
+  if (url.endsWith("spaces/AAA1/members?pageSize=1000") || url.includes("spaces/AAA1/members?")) return json({ memberships: [{ name: "spaces/AAA1/members/1", member: { name: "users/1", type: "HUMAN" } }, { name: "spaces/AAA1/members/9", member: { name: "users/55555", type: "HUMAN" }, role: "ROLE_MANAGER" }] });
+  if (url.endsWith("spaces/AAA1")) return json({ name: "spaces/AAA1", displayName: "שיעור", spaceDetails: { description: "תיאור", guidelines: "כללים" }, spaceHistoryState: "HISTORY_OFF", externalUserAllowed: true, createTime: "2026-01-01T00:00:00Z", membershipCount: { joinedDirectHumanUserCount: 2 }, spaceType: "SPACE" });
+  throw new Error("unmocked " + method + " " + url);
+};
+const call = async (op, body, token, q = "") => { const r = await worker.fetch(new Request(`https://w.dev/chatsite/${op}${q}`, { method: body ? "POST" : "GET", headers: { origin: "https://shmuel-lamed.github.io", ...(token ? { "x-chat-token": token } : {}) }, body: body ? JSON.stringify(body) : undefined }), env, { waitUntil() {} }); return { status: r.status, j: await r.json() }; };
+const ok = (c, m) => { if (!c) { console.error("FAIL:", m); process.exit(1); } console.log("ok -", m); };
+const T = (await call("login", { pin: "1234" })).j.token;
+let r = await call("group", { name: "מרחב חדש", description: "לתיאום", kind: "announce", external: true, emails: ["a@b.com", "bad@x.com"] }, T);
+const create = calls.find((c) => c[0] === "POST" && c[1].endsWith("v1/spaces"));
+ok(r.j.space === "spaces/NEW1" && create[2].predefinedPermissionSettings === "ANNOUNCEMENT_SPACE" && create[2].externalUserAllowed === true && create[2].spaceDetails.description === "לתיאום", "מרחב נוצר עם הודעות בלבד, גישה מבחוץ ותיאור");
+ok(r.j.failed.length === 1 && r.j.failed[0] === "bad@x.com", "חבר שלא נוסף מדווח בנפרד");
+r = await call("group", { name: "ריק", kind: "collab", external: false, emails: [] }, T);
+ok(r.status === 200 && r.j.space, "אפשר ליצור מרחב בלי חברים");
+r = await call("spaceinfo", null, T, "?space=spaces/AAA1");
+ok(r.j.description === "תיאור" && r.j.history === "off" && r.j.ext === true && r.j.members === 2, "פרטי המרחב: תיאור, היסטוריה כבויה, גישה מבחוץ");
+r = await call("spaceset", { space: "spaces/AAA1", history: "on" }, T);
+ok(r.j.history === "on" && calls.some((c) => c[0] === "PATCH" && c[1].includes("updateMask=spaceHistoryState")), "הפעלת ההיסטוריה");
+r = await call("spaceset", { space: "spaces/AAA1", description: "חדש", guidelines: "" }, T);
+ok(r.j.description === "חדש", "עדכון התיאור");
+r = await call("setrole", { space: "spaces/AAA1", mid: "spaces/AAA1/members/9", manager: false }, T);
+ok(r.j.ok && calls.some((c) => c[0] === "PATCH" && c[1].includes("members/9?updateMask=role") && c[2].role === "ROLE_MEMBER"), "ביטול ניהול לחבר");
+r = await call("setrole", { space: "spaces/AAA1", mid: "spaces/OTHER/members/9", manager: true }, T);
+ok(r.status === 400, "חבר ממרחב אחר נדחה");
+r = await call("person", null, T, "?uid=users/55555");
+ok(r.j.email === "yossi@example.com" && r.j.name === "יוסי כהן" && /googleusercontent/.test(r.j.photo), "כרטיס פרופיל עם מייל ותמונה");
+r = await call("person", null, T, "?uid=evil");
+ok(r.status === 400, "מזהה לא תקין נדחה");
+r = await call("members", null, T, "?space=spaces/AAA1");
+ok(r.j.members.some((m) => m.email === "yossi@example.com" && m.manager), "רשימת החברים כוללת מייל");
+console.log("ניהול מרחב: כל הבדיקות עברו");
