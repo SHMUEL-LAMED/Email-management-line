@@ -117,7 +117,10 @@ async function userPhoto(env, userRes) {
     const j = await gapi(env, `${PEOPLE}people/${id}?personFields=photos`);
     const ph = (j.photos || []).find((x) => x.url && !x.default);
     if (ph && /^https:\/\/[\w.-]+\.googleusercontent\.com\//.test(ph.url)) url = ph.url.replace(/=s\d+(-[\w-]+)?$/, "");
-  } catch {}
+  } catch {
+    // תקלה זמנית (למשל עומס בגוגל): לא שומרים "אין תמונה", כדי לנסות שוב בפעם הבאה
+    return "";
+  }
   await env.KV.put("photo:" + id, url || "-", { expirationTtl: 7 * 86400 });
   return url;
 }
@@ -143,6 +146,13 @@ async function members(env, space) {
 async function namedMembers(env, space) {
   const list = await memberList(env, space);
   await Promise.all(list.map(async (m) => { if (!m.name) m.name = await userName(env, m.uid); }));
+  return list;
+}
+// חברי המרחב עם תמונת פרופיל, לחלונית המשתתפים (כמו בגוגל צ'אט)
+async function membersWithPhotos(env, space) {
+  const list = await namedMembers(env, space);
+  // לא יותר מ-4 בקשות בבת אחת, כדי לא להיחסם בגוגל במרחב גדול
+  for (let i = 0; i < list.length; i += 4) await Promise.all(list.slice(i, i + 4).map(async (m) => { m.photo = await userPhoto(env, m.uid).catch(() => ""); }));
   return list;
 }
 const snippet = (m) => String(m?.text || "").replace(/\s+/g, " ").trim().slice(0, 90) || (m?.attachment?.length ? "📎 " + (m.attachment[0].contentName || "קובץ") : "");
@@ -377,7 +387,7 @@ export async function chatSiteApi(req, env, url) {
           space: s.name, dm: isDM(s), title: title || (isDM(s) ? "איש קשר" : "קבוצה בלי שם"), last: s.lastActiveTime || "",
           unread: !!(s.lastActiveTime && s.lastActiveTime > lr), muted: mute.includes(s.name), pinned: pins.includes(s.name),
           preview: prev?.text || "", previewWho: prev?.who || "",
-          photo, icon: icons[s.name.replace("spaces/", "")] || "",
+          photo, icon: icons[s.name.replace("spaces/", "")] || "", ext: !!s.externalUserAllowed,
         };
       }));
       return J({ spaces: list });
@@ -648,7 +658,7 @@ export async function chatSiteApi(req, env, url) {
       const space = url.searchParams.get("space");
       if (!spaceOk(space)) return J({ error: "שיחה לא תקינה" }, 400);
       const me = await myUserId(env);
-      const list = (await namedMembers(env, space)).map((m) => ({ ...m, me: m.uid === "users/" + me }));
+      const list = (await membersWithPhotos(env, space)).map((m) => ({ ...m, me: m.uid === "users/" + me }));
       return J({ members: list.sort((a, b) => b.me - a.me || a.name.localeCompare(b.name, "he")) });
     }
     if (op === "reactors") {
