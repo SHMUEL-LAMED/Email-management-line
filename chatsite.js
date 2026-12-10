@@ -145,6 +145,12 @@ async function namedMembers(env, space) {
   await Promise.all(list.map(async (m) => { if (!m.name) m.name = await userName(env, m.uid); }));
   return list;
 }
+// חברי המרחב עם תמונת פרופיל, לחלונית המשתתפים (כמו בגוגל צ'אט)
+async function membersWithPhotos(env, space) {
+  const list = await namedMembers(env, space);
+  await Promise.all(list.map(async (m) => { m.photo = await userPhoto(env, m.uid).catch(() => ""); }));
+  return list;
+}
 const snippet = (m) => String(m?.text || "").replace(/\s+/g, " ").trim().slice(0, 90) || (m?.attachment?.length ? "📎 " + (m.attachment[0].contentName || "קובץ") : "");
 async function readState(env, space) {
   try { return (await gapi(env, `${CHAT}users/me/${space}/spaceReadState`)).lastReadTime || "1970-01-01T00:00:00Z"; }
@@ -377,7 +383,7 @@ export async function chatSiteApi(req, env, url) {
           space: s.name, dm: isDM(s), title: title || (isDM(s) ? "איש קשר" : "קבוצה בלי שם"), last: s.lastActiveTime || "",
           unread: !!(s.lastActiveTime && s.lastActiveTime > lr), muted: mute.includes(s.name), pinned: pins.includes(s.name),
           preview: prev?.text || "", previewWho: prev?.who || "",
-          photo, icon: icons[s.name.replace("spaces/", "")] || "",
+          photo, icon: icons[s.name.replace("spaces/", "")] || "", ext: !!s.externalUserAllowed,
         };
       }));
       return J({ spaces: list });
@@ -648,7 +654,7 @@ export async function chatSiteApi(req, env, url) {
       const space = url.searchParams.get("space");
       if (!spaceOk(space)) return J({ error: "שיחה לא תקינה" }, 400);
       const me = await myUserId(env);
-      const list = (await namedMembers(env, space)).map((m) => ({ ...m, me: m.uid === "users/" + me }));
+      const list = (await membersWithPhotos(env, space)).map((m) => ({ ...m, me: m.uid === "users/" + me }));
       return J({ members: list.sort((a, b) => b.me - a.me || a.name.localeCompare(b.name, "he")) });
     }
     if (op === "reactors") {
