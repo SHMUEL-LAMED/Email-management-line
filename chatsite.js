@@ -427,6 +427,31 @@ export async function chatSiteApi(req, env, url) {
       // more: יש עוד הודעות ישנות יותר; oldest: מאיפה להמשיך לטעון אחורה
       return J({ messages: msgs, more: op === "messages" && raw.length >= PAGE, oldest: raw[0]?.createTime || "", lastRead: lastRead || "" });
     }
+    if (op === "file" && req.method === "POST") {
+      // Save the original attachment directly to the connected user's Drive.
+      const ref = String(body.ref || ""), drive = String(body.drive || "");
+      const name = String(body.name || "קובץ").replace(/[\x00-\x1f]/g, " ").trim().slice(0, 200) || "קובץ";
+      if ((!ref && !drive) || ref.length > 3000 || /[?#%\\]/.test(ref) || ref.includes("..") || (drive && !/^[\w-]{1,200}$/.test(drive))) return J({error:"קובץ לא תקין"},400);
+      const token = await accessToken(env), auth = {Authorization:"Bearer " + token};
+      let result;
+      if (!ref) {
+        result = await fetch("https://www.googleapis.com/drive/v3/files/" + encodeURIComponent(drive) + "/copy?fields=id,name,webViewLink", {method:"POST",headers:{...auth,"content-type":"application/json"},body:JSON.stringify({name})});
+      } else {
+        const source = await fetch(CHAT + "media/" + ref + "?alt=media", {headers:auth});
+        if (!source.ok || !source.body) return J({error:"לא ניתן לקרוא את הקובץ המקורי"},502);
+        const mime = (source.headers.get("content-type") || "application/octet-stream").split(";")[0];
+        const length = source.headers.get("content-length");
+        const start = await fetch("https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable&fields=id,name,webViewLink", {method:"POST",headers:{...auth,"content-type":"application/json","X-Upload-Content-Type":mime,...(length && /^\d+$/.test(length) ? {"X-Upload-Content-Length":length} : {})},body:JSON.stringify({name})});
+        const location = start.headers.get("location");
+        if (!start.ok || !location) { await source.body.cancel().catch(()=>{}); return J({error:"לא ניתן לפתוח העלאה לדרייב ("+start.status+")"},502); }
+        const upload = new URL(location);
+        if (upload.protocol !== "https:" || upload.hostname !== "www.googleapis.com") { await source.body.cancel().catch(()=>{}); return J({error:"כתובת העלאה לא תקינה"},502); }
+        result = await fetch(upload, {method:"PUT",headers:{"content-type":mime},body:source.body,redirect:"manual"});
+      }
+      const saved = await result.json().catch(()=>({}));
+      if (!result.ok || !saved.id) return J({error:"העלאה לדרייב נכשלה ("+result.status+")"},502);
+      return J({id:saved.id,name:saved.name || name});
+    }
     if (op === "file") {
       // הורדת קובץ שצורף בצאט (דרך ה-API של גוגל, עם אותו חיבור)
       const ref = url.searchParams.get("ref") || "";
