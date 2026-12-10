@@ -431,22 +431,64 @@ export async function chatSiteApi(req, env, url) {
       // Save the original attachment directly to the connected user's Drive.
       const ref = String(body.ref || ""), drive = String(body.drive || "");
       const name = String(body.name || "קובץ").replace(/[\x00-\x1f]/g, " ").trim().slice(0, 200) || "קובץ";
-      if ((!ref && !drive) || ref.length > 3000 || /[?#%\\]/.test(ref) || ref.includes("..") || (drive && !/^[\w-]{1,200}$/.test(drive))) return J({error:"קובץ לא תקין"},400);
+      if ((body.action !== "index" && !ref && !drive) || ref.length > 3000 || /[?#%\\]/.test(ref) || ref.includes("..") || (drive && !/^[\w-]{1,200}$/.test(drive))) return J({error:"קובץ לא תקין"},400);
       const token = await accessToken(env), auth = {Authorization:"Bearer " + token};
+      const base = "https://www.googleapis.com/drive/v3/files";
+      async function driveRequest(path, opts = {}) {
+        const r = await fetch(base + path, {...opts,headers:{...auth,...(opts.body ? {"content-type":"application/json"} : {})}});
+        const j = await r.json().catch(()=>({}));
+        if (!r.ok) { const e = new Error("Drive " + r.status); e.status = r.status; throw e; }
+        return j;
+      }
+      const find = async (q, fields = "id,name,parents,sha256Checksum,size,appProperties") => {
+        const all = []; let page = "";
+        do {
+          const data = await driveRequest("?" + new URLSearchParams({q,fields:"nextPageToken,files("+fields+")",pageSize:"100",...(page ? {pageToken:page} : {})}));
+          all.push(...(data.files || [])); page = data.nextPageToken || "";
+        } while (page);
+        return all;
+      };
+      const quote = v => "'" + String(v).replace(/\\/g,"\\\\").replace(/'/g,"\\'") + "'";
+      if (body.action === "index") { const files = await find("trashed = false and appProperties has { key=\'chatSource\' }","id,name,appProperties"); return J({files:files.map(f=>({key:f.appProperties?.chatSource,id:f.id,name:f.name})).filter(f=>f.key)}); }
+      const key = await sha(ref ? "ref:"+ref : "drive:"+drive);
+      const marker = "appProperties has { key='chatSource' and value="+quote(key)+" }";
+      const existing = (await find("trashed = false and "+marker))[0];
+      if (existing) return J({id:existing.id,name:existing.name,reused:true});
+      if (body.action === "status") return J({missing:true});
+      let folder = (await find("trashed = false and 'root' in parents and mimeType = 'application/vnd.google-apps.folder' and name = "+quote("קבצי אתר הצ'אטים"),"id,name"))[0];
+      if (!folder) folder = await driveRequest("?fields=id,name",{method:"POST",body:JSON.stringify({name:"קבצי אתר הצ'אטים",mimeType:"application/vnd.google-apps.folder",parents:["root"]})});
+      const metadata = {name,parents:[folder.id],appProperties:{chatSource:key}};
       let result;
       if (!ref) {
-        result = await fetch("https://www.googleapis.com/drive/v3/files/" + encodeURIComponent(drive) + "/copy?fields=id,name,webViewLink", {method:"POST",headers:{...auth,"content-type":"application/json"},body:JSON.stringify({name})});
+        result = await fetch("https://www.googleapis.com/drive/v3/files/" + encodeURIComponent(drive) + "/copy?fields=id,name,webViewLink", {method:"POST",headers:{...auth,"content-type":"application/json"},body:JSON.stringify(metadata)});
       } else {
         const source = await fetch(CHAT + "media/" + ref + "?alt=media", {headers:auth});
         if (!source.ok || !source.body) return J({error:"לא ניתן לקרוא את הקובץ המקורי"},502);
         const mime = (source.headers.get("content-type") || "application/octet-stream").split(";")[0];
         const length = source.headers.get("content-length");
-        const start = await fetch("https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable&fields=id,name,webViewLink", {method:"POST",headers:{...auth,"content-type":"application/json","X-Upload-Content-Type":mime,...(length && /^\d+$/.test(length) ? {"X-Upload-Content-Length":length} : {})},body:JSON.stringify({name})});
+        // Earlier releases did not tag uploads. Only adopt a unique root file
+        // with an exact content checksum, never a filename-only match.
+        let payload = source.body;
+        if (length && Number(length) <= 32 * 1024 * 1024) {
+          const candidate = await find("trashed = false and 'root' in parents and 'me' in owners and createdTime >= '2026-12-10T20:05:00' and name = "+quote(name));
+          if (candidate.some(f=>f.sha256Checksum && String(f.size)===length)) {
+            const bytes = await source.arrayBuffer();
+            payload = bytes;
+            const digest = [...new Uint8Array(await crypto.subtle.digest("SHA-256",bytes))].map(b=>b.toString(16).padStart(2,"0")).join("");
+            const matches = candidate.filter(f=>f.sha256Checksum===digest && String(f.size)===length);
+            if (matches.length===1) {
+              const f = matches[0];
+              const moved = await driveRequest("/"+encodeURIComponent(f.id)+"?"+new URLSearchParams({addParents:folder.id,removeParents:(f.parents||[]).join(","),fields:"id,name"}),{method:"PATCH",body:JSON.stringify({appProperties:{chatSource:key}})});
+              return J({id:moved.id,name:moved.name,reused:true,migrated:true});
+            }
+          }
+        }
+        const start = await fetch("https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable&fields=id,name,webViewLink", {method:"POST",headers:{...auth,"content-type":"application/json","X-Upload-Content-Type":mime,...(length && /^\d+$/.test(length) ? {"X-Upload-Content-Length":length} : {})},body:JSON.stringify(metadata)});
         const location = start.headers.get("location");
         if (!start.ok || !location) { await source.body.cancel().catch(()=>{}); return J({error:"לא ניתן לפתוח העלאה לדרייב ("+start.status+")"},502); }
         const upload = new URL(location);
         if (upload.protocol !== "https:" || upload.hostname !== "www.googleapis.com") { await source.body.cancel().catch(()=>{}); return J({error:"כתובת העלאה לא תקינה"},502); }
-        result = await fetch(upload, {method:"PUT",headers:{"content-type":mime},body:source.body,redirect:"manual"});
+        result = await fetch(upload, {method:"PUT",headers:{"content-type":mime},body:payload,redirect:"manual"});
       }
       const saved = await result.json().catch(()=>({}));
       if (!result.ok || !saved.id) return J({error:"העלאה לדרייב נכשלה ("+result.status+")"},502);
