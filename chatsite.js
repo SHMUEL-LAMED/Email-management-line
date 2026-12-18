@@ -202,6 +202,82 @@ async function threadRead(env, thread, latest) {
   if (TH_READ.size > 2000) TH_READ.delete(TH_READ.keys().next().value);
   return read;
 }
+// שרשורים שאני עוקב אחריהם (פתחתי, עניתי או תייגו אותי) ויש בהם תגובות של אחרים שלא קראתי.
+// משמש את רשימת השיחות באתר (שיחה מודגשת), את מסך השרשורים, את ההתראות ואת הקו בטלפון.
+// לכל שיחה נשמר בזיכרון עד שהשיחה משתנה, ולא יותר משתי דקות (כדי לתפוס קריאה בגוגל צ'אט עצמו).
+const TH_SPACE = new Map(), ROOTS = new Map();
+const mentionsMe = (m, me) => (m?.annotations || []).some((a) => a.type === "USER_MENTION" && (a.userMention?.user?.name === "users/" + me || a.userMention?.type === "ALL" || a.userMention?.user?.name === "users/all"));
+async function threadRoot(env, space, thread) {
+  if (ROOTS.has(thread)) return ROOTS.get(thread);
+  const f = encodeURIComponent(`thread.name = ${thread}`);
+  const m = ((await gapi(env, `${CHAT}${space}/messages?pageSize=1&filter=${f}&orderBy=${encodeURIComponent("createTime asc")}`)).messages || [])[0] || null;
+  ROOTS.set(thread, m);
+  if (ROOTS.size > 3000) ROOTS.delete(ROOTS.keys().next().value);
+  return m;
+}
+const dropThreads = (space) => TH_SPACE.delete(space);
+async function unreadThreads(env, space, lat, me, all = false) {
+  const c = TH_SPACE.get(space), now = Date.now();
+  if (!all && c && c.lat === lat && now - c.at < 120000) return c.items;
+  const since = new Date(now - 14 * 86400000).toISOString();
+  let items = [];
+  if (lat && lat > since) {
+    const f = encodeURIComponent(`createTime > "${since}"`);
+    const raw = (await gapi(env, `${CHAT}${space}/messages?pageSize=200&filter=${f}&orderBy=${encodeURIComponent("createTime desc")}`)).messages || [];
+    const by = {};
+    for (const m of raw) if (m.thread?.name) (by[m.thread.name] = by[m.thread.name] || []).push(m);
+    const cand = Object.entries(by).map(([t, ms]) => {
+      const others = ms.filter((m) => m.threadReply && (m.sender?.name || "") !== "users/" + me);
+      return { t, ms, others, latest: others.reduce((a, m) => (tms(m.createTime) > tms(a) ? m.createTime : a), "") };
+    }).filter((x) => x.others.length).sort((a, b) => tms(b.latest) - tms(a.latest)).slice(0, 12);
+    let rootBudget = 4, names = null;
+    const nm = async (u) => { if (!names) names = await members(env, space).catch(() => ({})); return names[u] || (await userName(env, u)); };
+    for (const x of cand) {
+      const read = await threadRead(env, x.t, x.latest);
+      if (read === null) continue;
+      const fresh = x.others.filter((m) => tms(m.createTime) > tms(read)).sort((a, b) => tms(a.createTime) - tms(b.createTime));
+      if (!fresh.length) continue;
+      let root = x.ms.find((m) => !m.threadReply) || null;
+      if (!root && rootBudget-- > 0) root = await threadRoot(env, space, x.t).catch(() => null);
+      const followed = [root, ...x.ms].some((m) => m && ((m.sender?.name || "") === "users/" + me || mentionsMe(m, me)));
+      if (!followed && !all) continue;
+      const reps = [];
+      for (const m of fresh.slice(-5)) reps.push({ id: m.name || "", who: await nm(m.sender?.name || ""), text: snippet(m).slice(0, 300), full: String(m.text || "").slice(0, 600), at: m.createTime || "" });
+      const lastM = fresh[fresh.length - 1];
+      items.push({
+        thread: x.t, rootId: root?.name || "", n: fresh.length, last: lastM.createTime || "", read,
+        who: reps[reps.length - 1].who, text: reps[reps.length - 1].text,
+        root: root ? snippet(root) : "", rootWho: root ? ((root.sender?.name || "") === "users/" + me ? "אתה" : await nm(root.sender?.name || "")) : "",
+        toMe: fresh.some((m) => mentionsMe(m, me)), followed, reps,
+      });
+    }
+  }
+  if (!all) {
+    TH_SPACE.set(space, { lat, at: now, items });
+    if (TH_SPACE.size > 300) TH_SPACE.delete(TH_SPACE.keys().next().value);
+  }
+  return items;
+}
+async function markThreadRead(env, thread, at) {
+  const t = at || new Date().toISOString();
+  await gapi(env, `${CHAT}users/me/${thread}/threadReadState?updateMask=lastReadTime`, { method: "PATCH", body: { lastReadTime: t } });
+  TH_READ.set(thread, { latest: "", read: t, at: Date.now() });
+  dropThreads(thread.split("/threads/")[0]);
+}
+// לקו בטלפון: שרשורים עם תגובות חדשות בקבוצות הפעילות (לא שיחות פרטיות, לא מושתקות)
+export async function phoneThreads(env) {
+  const me = await myUserId(env);
+  const mute = await kvJson(env, "mute", []);
+  const since = new Date(Date.now() - 14 * 86400000).toISOString();
+  const spaces = ((await gapi(env, `${CHAT}spaces?pageSize=1000`)).spaces || [])
+    .filter((s) => !isDM(s) && !mute.includes(s.name) && (s.lastActiveTime || "") > since)
+    .sort((a, b) => String(b.lastActiveTime || "").localeCompare(String(a.lastActiveTime || ""))).slice(0, 8);
+  const out = await Promise.all(spaces.map(async (s) => ({ space: s.name, title: s.displayName || "קבוצה בלי שם", items: await unreadThreads(env, s.name, s.lastActiveTime || "", me).catch(() => []) })));
+  return out.filter((x) => x.items.length);
+}
+export async function phoneThreadsRead(env, threads) {
+  await Promise.all((threads || []).slice(0, 20).map((t) => markThreadRead(env, t).catch(() => {})));
+}
 const msgOk = (space, m) => typeof m === "string" && m.startsWith(space + "/messages/") && /^spaces\/[\w-]+\/messages\/[\w.-]+$/.test(m);
 const isoOk = (t) => /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d+)?Z$/.test(String(t || ""));
 const emailOk = (e) => /^[^\s@"\\/]+@[^\s@"\\/]+\.[^\s@"\\/]+$/.test(String(e || "")) && String(e).length < 200;
@@ -390,7 +466,8 @@ export async function chatSiteApi(req, env, url) {
       const me = await myUserId(env);
       const [mute, pins, icons] = await Promise.all([kvJson(env, "mute", []), kvJson(env, "cs:pins", []), kvJson(env, "cs:icons", {})]);
       // תצוגה מקדימה של ההודעה האחרונה נשמרת ב-KV ומתחדשת רק לשיחה שהשתנתה, ולא יותר מכמה בכל בקשה
-      let budget = 8;
+      let budget = 8, thBudget = 3;
+      const thSince = new Date(Date.now() - 14 * 86400000).toISOString();
       const j = await gapi(env, `${CHAT}spaces?pageSize=1000`);
       const spaces = (j.spaces || []).sort((a, b) => String(b.lastActiveTime || "").localeCompare(String(a.lastActiveTime || ""))).slice(0, 40);
       const list = await Promise.all(spaces.map(async (s) => {
@@ -416,7 +493,16 @@ export async function chatSiteApi(req, env, url) {
             await env.KV.put("cs:prev:" + s.name, JSON.stringify(prev), { expirationTtl: 30 * 86400 });
           } catch {}
         }
+        // שרשורים שאני עוקב אחריהם עם תגובות חדשות: רק בקבוצות פעילות, ולא יותר משלוש שיחות שמחושבות מחדש בכל בקשה
+        let th = [];
+        if (!isDM(s) && (s.lastActiveTime || "") > thSince) {
+          const c = TH_SPACE.get(s.name);
+          if (c && c.lat === (s.lastActiveTime || "") && Date.now() - c.at < 120000) th = c.items;
+          else if (thBudget-- > 0) th = await unreadThreads(env, s.name, s.lastActiveTime || "", me).catch(() => []);
+          else th = c ? c.items : [];
+        }
         return {
+          th: th.map(({ reps, ...x }) => x),
           space: s.name, dm: isDM(s), title: title || (isDM(s) ? "איש קשר" : "קבוצה בלי שם"), last: s.lastActiveTime || "",
           unread: !!(s.lastActiveTime && s.lastActiveTime > lr), muted: mute.includes(s.name), pinned: pins.includes(s.name),
           preview: prev?.text || "", previewWho: prev?.who || "",
@@ -470,13 +556,27 @@ export async function chatSiteApi(req, env, url) {
           quote: qn ? { id: qn, text: qm ? snippet(qm) : "", who: qm ? await nameOf(qm.sender?.name || "") : "" } : null,
           edited: !!(m.lastUpdateTime && m.lastUpdateTime !== m.createTime && !m.deleteTime),
           thread: m.thread?.name || "", replies: replies[m.thread?.name] || 0,
-          ...(thRead[m.thread?.name] ? { lastRep: thRead[m.thread.name].latest, ...(thRead[m.thread.name].read !== null ? { thNew: others[m.thread.name].filter((x) => tms(x) > tms(thRead[m.thread.name].read)).length } : {}) } : {}),
+          ...(thRead[m.thread?.name] && !m.threadReply ? { lastRep: thRead[m.thread.name].latest, ...(thRead[m.thread.name].read !== null ? { thNew: others[m.thread.name].filter((x) => tms(x) > tms(thRead[m.thread.name].read)).length } : {}) } : {}),
           reacts: (m.emojiReactionSummaries || []).map((r) => ({ e: r.emoji?.unicode || (r.emoji?.customEmoji ? "🙂" : ""), n: r.reactionCount || 1 })).filter((r) => r.e),
           atts: (m.attachment || []).map((a) => ({ name: a.contentName || "קובץ", type: a.contentType || "", ref: a.attachmentDataRef?.resourceName || "", drive: a.driveDataRef?.driveFileId || "" })),
         });
       }
+      // old: שרשורים שההודעה הפותחת שלהם ישנה מדי ולא נטענה, ויש בהם תגובות חדשות
+      const old = [];
+      if (op === "messages" && !before) {
+        const roots = new Set(raw.filter((m) => !m.threadReply).map((m) => m.thread?.name));
+        let rb = 4;
+        for (const [t, r] of Object.entries(thRead)) {
+          if (roots.has(t) || r.read === null) continue;
+          const n = others[t].filter((x) => tms(x) > tms(r.read)).length;
+          if (!n) continue;
+          const root = rb-- > 0 ? await threadRoot(env, space, t).catch(() => null) : null;
+          const lastM = raw.filter((m) => m.thread?.name === t && m.threadReply && (m.sender?.name || "") !== "users/" + me).at(-1);
+          old.push({ thread: t, n, last: r.latest, root: root ? snippet(root) : "", rootWho: root ? await nameOf(root.sender?.name || "") : "", who: lastM ? await nameOf(lastM.sender?.name || "") : "", text: lastM ? snippet(lastM) : "" });
+        }
+      }
       // more: יש עוד הודעות ישנות יותר; oldest: מאיפה להמשיך לטעון אחורה
-      return J({ messages: msgs, more: op === "messages" && raw.length >= PAGE, oldest: raw[0]?.createTime || "", lastRead: lastRead || "" });
+      return J({ messages: msgs, old, more: op === "messages" && raw.length >= PAGE, oldest: raw[0]?.createTime || "", lastRead: lastRead || "" });
     }
     if (op === "file" && req.method === "POST") {
       // Save the original attachment directly to the connected user's Drive.
@@ -831,6 +931,11 @@ export async function chatSiteApi(req, env, url) {
       // סימון כלא נקרא: "קראתי עד" זז לרגע שלפני ההודעה שנבחרה
       if (!spaceOk(body.space) || !isoOk(body.at)) return J({ error: "שיחה לא תקינה" }, 400);
       const t = new Date(new Date(body.at).getTime() - 1000).toISOString();
+      if (body.thread) {
+        if (!threadOk(body.space, body.thread)) return J({ error: "שרשור לא תקין" }, 400);
+        await markThreadRead(env, body.thread, t);
+        return J({ ok: true });
+      }
       await gapi(env, `${CHAT}users/me/${body.space}/spaceReadState?updateMask=lastReadTime`, { method: "PATCH", body: { lastReadTime: t } });
       return J({ ok: true });
     }
@@ -844,11 +949,10 @@ export async function chatSiteApi(req, env, url) {
     if (op === "read") {
       if (!spaceOk(body.space)) return J({ error: "שיחה לא תקינה" }, 400);
       // שרשור: מסמנים כנקרא רק אותו, כמו בגוגל צ'אט
-      if (body.thread) {
-        if (!threadOk(body.space, body.thread)) return J({ error: "שרשור לא תקין" }, 400);
-        const t = new Date().toISOString();
-        await gapi(env, `${CHAT}users/me/${body.thread}/threadReadState?updateMask=lastReadTime`, { method: "PATCH", body: { lastReadTime: t } });
-        TH_READ.set(body.thread, { latest: "", read: t, at: Date.now() });
+      if (body.thread || Array.isArray(body.threads)) {
+        const ts = body.thread ? [body.thread] : body.threads.slice(0, 20);
+        if (!ts.length || !ts.every((t) => threadOk(body.space, t))) return J({ error: "שרשור לא תקין" }, 400);
+        await Promise.all(ts.map((t) => markThreadRead(env, t)));
         return J({ ok: true });
       }
       await markRead(env, body.space);
