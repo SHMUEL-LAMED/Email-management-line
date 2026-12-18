@@ -20,8 +20,13 @@ const msgs = [
   { name: "spaces/G/messages/f", sender: { name: "users/2" }, text: "תשובה חדשה 2", thread: { name: "spaces/G/threads/T1" }, threadReply: true, createTime: ago(10) },
   { name: "spaces/G/messages/g", sender: { name: "users/2" }, text: "המשך בשרשור הישן", thread: { name: "spaces/G/threads/T3" }, threadReply: true, createTime: LAST },
 ];
+// שיחה פרטית: שרשור שהאדם השני פתח וענה בו – בשיחה פרטית כל שרשור נחשב שלי
+const dmMsgs = [
+  { name: "spaces/D/messages/q", sender: { name: "users/2" }, text: "שאלה בפרטי", thread: { name: "spaces/D/threads/TD" }, createTime: ago(20) },
+  { name: "spaces/D/messages/q2", sender: { name: "users/2" }, text: "המשך בפרטי", thread: { name: "spaces/D/threads/TD" }, threadReply: true, createTime: ago(3) },
+];
 const oldRoot = { name: "spaces/G/messages/old", sender: { name: "users/1" }, text: "הודעה ישנה שלי", thread: { name: "spaces/G/threads/T3" }, createTime: ago(30 * 24 * 60) };
-const reads = { T1: ago(45), T2: ago(45), T3: ago(60) };
+const reads = { T1: ago(45), T2: ago(45), T3: ago(60), TD: ago(30) };
 const patched = [];
 const json = (o) => new Response(JSON.stringify(o), { headers: { "content-type": "application/json" } });
 globalThis.fetch = async (input, init = {}) => {
@@ -29,7 +34,7 @@ globalThis.fetch = async (input, init = {}) => {
   const method = init.method || "GET";
   if (url.includes("oauth2")) return json({ access_token: "at", expires_in: 3600 });
   if (url.includes("people.googleapis.com")) return json({ names: [{ displayName: "משה" }] });
-  const tr = url.match(/threads\/(T\d)\/threadReadState/);
+  const tr = url.match(/threads\/(T\w)\/threadReadState/);
   if (tr) {
     if (method === "PATCH") { const t = JSON.parse(init.body).lastReadTime; patched.push(tr[1] + "@" + t); reads[tr[1]] = t; return json({ lastReadTime: t }); }
     return json({ lastReadTime: reads[tr[1]] });
@@ -37,6 +42,7 @@ globalThis.fetch = async (input, init = {}) => {
   if (url.includes("/spaceReadState")) return json({ lastReadTime: ago(5) });
   if (url.includes("/members")) return json({ memberships: [{ member: { name: "users/1", displayName: "אני" } }, { member: { name: "users/2", displayName: "משה כהן" } }, { member: { name: "users/3", displayName: "דוד" } }] });
   if (url.includes("/messages?") && url.includes("thread.name = spaces/G/threads/T3") && url.includes("pageSize=1&")) return json({ messages: [oldRoot] });
+  if (url.includes("/spaces/D/messages?")) return json({ messages: dmMsgs.slice().reverse() });
   if (url.includes("/messages?")) { const f = url.match(/createTime > "([^"]+)"/); return json({ messages: msgs.filter((m) => !f || Date.parse(m.createTime) > Date.parse(f[1])).reverse() }); }
   if (url.includes("chat.googleapis.com/v1/spaces?")) return json({ spaces: [{ name: "spaces/G", spaceType: "SPACE", displayName: "צוות", lastActiveTime: LAST }, { name: "spaces/D", spaceType: "DIRECT_MESSAGE", lastActiveTime: ago(3) }] });
   throw new Error("unmocked " + method + " " + url);
@@ -52,7 +58,8 @@ const assert = (c, m) => { if (!c) { console.error("FAIL:", m); process.exit(1);
 const T = (await call("login", { pin: "1234" })).j.token;
 const sp = (await call("spaces", null, T)).j.spaces;
 const g = sp.find((s) => s.space === "spaces/G"), d = sp.find((s) => s.space === "spaces/D");
-assert(g.th.length === 2 && d.th.length === 0, "רשימת השיחות: שני שרשורים שאני עוקב אחריהם עם חדשות, ולא בשיחה פרטית");
+assert(g.th.length === 2, "רשימת השיחות: שני שרשורים שאני עוקב אחריהם עם חדשות");
+assert(d.th.length === 1 && d.th[0].root === "שאלה בפרטי" && d.th[0].n === 1, "שיחה פרטית: שרשור שהאדם השני פתח נחשב, כמו בגוגל צ'אט");
 const t1 = g.th.find((x) => x.thread === "spaces/G/threads/T1"), t3 = g.th.find((x) => x.thread === "spaces/G/threads/T3");
 assert(t1 && t1.n === 2 && t1.who === "משה כהן" && t1.text === "תשובה חדשה 2" && t1.root === "שאלה שלי" && t1.rootWho === "אתה", "שרשור שפתחתי: שתי תגובות חדשות של אחרים (התגובה שלי לא נספרת), עם השולח והטקסט");
 assert(t3 && t3.n === 1 && t3.root === "הודעה ישנה שלי", "שרשור ישן: ההודעה הפותחת נטענת בנפרד, ואני עוקב כי פתחתי אותו");
@@ -82,10 +89,12 @@ const convs = await chatUnreadAll(env, "group");
 const cg = convs.find((c) => c.space === "spaces/G");
 assert(cg && cg.threads.length === 2 && cg.msgs.filter((m) => m.pre).length === 2 && cg.msgs.find((m) => m.pre && m.pre.includes("הודעה ישנה שלי")), "בקו: תגובות חדשות בשרשורים מוקראות עם ההודעה הפותחת של השרשור");
 assert(new Set(cg.msgs.map((m) => m.name)).size === cg.msgs.length, "בקו: אין הודעה שמוקראת פעמיים");
-assert((await chatUnreadAll(env, "dm")).every((c) => !c.threads), "בשיחות פרטיות לא נבדקים שרשורים");
+const cd = (await chatUnreadAll(env, "dm")).find((c) => c.space === "spaces/D");
+assert(cd && cd.dm && cd.title === "משה כהן" && cd.threads.length === 1 && cd.msgs.some((m) => m.pre && m.pre.includes("שאלה בפרטי")), "בקו: גם שרשורים בשיחה פרטית מוקראים, עם שם האדם");
+assert(!(await chatUnreadAll(env, "group")).some((c) => c.space === "spaces/D"), "בקו: שיחה פרטית לא מופיעה בקבוצות");
 await phoneThreadsRead(env, ["spaces/G/threads/T3"]);
 const ph = await phoneThreads(env);
-assert(ph.length === 1 && ph[0].title === "צוות" && ph[0].items[0].reps.length === 1 && ph[0].items[0].reps[0].full === "תשובה חדשה 2", "לקו: קבוצות עם שרשורים חדשים, עם הטקסט המלא של התגובות");
+assert(ph.length === 2 && ph[0].title === "צוות" && ph[0].items[0].reps.length === 1 && ph[0].items[0].reps[0].full === "תשובה חדשה 2", "לקו: קבוצות עם שרשורים חדשים, עם הטקסט המלא של התגובות");
 await phoneThreadsRead(env, ["spaces/G/threads/T1"]);
-assert((await phoneThreads(env)).length === 0, "הקו מסמן את השרשורים כנקראו");
+assert((await phoneThreads(env)).filter((x) => !x.dm).length === 0, "הקו מסמן את השרשורים כנקראו");
 console.log("שרשורים: כל הבדיקות עברו");

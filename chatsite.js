@@ -216,7 +216,7 @@ async function threadRoot(env, space, thread) {
   return m;
 }
 const dropThreads = (space) => TH_SPACE.delete(space);
-async function unreadThreads(env, space, lat, me, all = false) {
+async function unreadThreads(env, space, lat, me, all = false, dm = false) {
   const c = TH_SPACE.get(space), now = Date.now();
   if (!all && c && c.lat === lat && now - c.at < 120000) return c.items;
   const since = new Date(now - 14 * 86400000).toISOString();
@@ -240,7 +240,8 @@ async function unreadThreads(env, space, lat, me, all = false) {
       let root = x.ms.find((m) => !m.threadReply) || null;
       if (!root && rootBudget-- > 0) root = await threadRoot(env, space, x.t).catch(() => null);
       const followed = [root, ...x.ms].some((m) => m && ((m.sender?.name || "") === "users/" + me || mentionsMe(m, me)));
-      if (!followed && !all) continue;
+      // בשיחה פרטית כל שרשור הוא שלי (רק שנינו בשיחה)
+      if (!followed && !all && !dm) continue;
       const reps = [];
       for (const m of fresh.slice(-5)) reps.push({ id: m.name || "", who: await nm(m.sender?.name || ""), text: snippet(m).slice(0, 300), full: String(m.text || "").slice(0, 600), at: m.createTime || "" });
       const lastM = fresh[fresh.length - 1];
@@ -264,16 +265,19 @@ async function markThreadRead(env, thread, at) {
   TH_READ.set(thread, { latest: "", read: t, at: Date.now() });
   dropThreads(thread.split("/threads/")[0]);
 }
-// לקו בטלפון: שרשורים עם תגובות חדשות בקבוצות הפעילות (לא שיחות פרטיות, לא מושתקות)
+// לקו בטלפון: שרשורים עם תגובות חדשות בשיחות הפעילות (קבוצות ושיחות פרטיות, לא מושתקות)
 export async function phoneThreads(env) {
   const me = await myUserId(env);
   const mute = await kvJson(env, "mute", []);
   const since = new Date(Date.now() - 14 * 86400000).toISOString();
   const spaces = ((await gapi(env, `${CHAT}spaces?pageSize=1000`)).spaces || [])
-    .filter((s) => !isDM(s) && !mute.includes(s.name) && (s.lastActiveTime || "") > since)
+    .filter((s) => !mute.includes(s.name) && (s.lastActiveTime || "") > since)
     .sort((a, b) => String(b.lastActiveTime || "").localeCompare(String(a.lastActiveTime || ""))).slice(0, 8);
-  const out = await Promise.all(spaces.map(async (s) => ({ space: s.name, title: s.displayName || "קבוצה בלי שם", items: await unreadThreads(env, s.name, s.lastActiveTime || "", me).catch(() => []) })));
-  return out.filter((x) => x.items.length);
+  const out = await Promise.all(spaces.map(async (s) => ({ space: s.name, dm: isDM(s), title: s.displayName || "", items: await unreadThreads(env, s.name, s.lastActiveTime || "", me, false, isDM(s)).catch(() => []) })));
+  const res = out.filter((x) => x.items.length);
+  // שם של שיחה פרטית: האדם השני בשיחה
+  for (const x of res) if (!x.title) x.title = x.dm ? (await env.KV.get("cs:title:" + x.space)) || Object.entries(await members(env, x.space).catch(() => ({}))).find(([u]) => u !== "users/" + me)?.[1] || "איש קשר" : "קבוצה בלי שם";
+  return res;
 }
 export async function phoneThreadsRead(env, threads) {
   await Promise.all((threads || []).slice(0, 20).map((t) => markThreadRead(env, t).catch(() => {})));
@@ -495,10 +499,10 @@ export async function chatSiteApi(req, env, url) {
         }
         // שרשורים שאני עוקב אחריהם עם תגובות חדשות: רק בקבוצות פעילות, ולא יותר משלוש שיחות שמחושבות מחדש בכל בקשה
         let th = [];
-        if (!isDM(s) && (s.lastActiveTime || "") > thSince) {
+        if ((s.lastActiveTime || "") > thSince) {
           const c = TH_SPACE.get(s.name);
           if (c && c.lat === (s.lastActiveTime || "") && Date.now() - c.at < 120000) th = c.items;
-          else if (thBudget-- > 0) th = await unreadThreads(env, s.name, s.lastActiveTime || "", me).catch(() => []);
+          else if (thBudget-- > 0) th = await unreadThreads(env, s.name, s.lastActiveTime || "", me, false, isDM(s)).catch(() => []);
           else th = c ? c.items : [];
         }
         return {
