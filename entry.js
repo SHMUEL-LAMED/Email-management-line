@@ -133,7 +133,7 @@ async function claudeSiteApi(req, env, url) {
   const J = (o, status = 200) => new Response(JSON.stringify(o), { status, headers: { "content-type": "application/json; charset=utf-8", "cache-control": "no-store", ...cors } });
   if (req.method === "OPTIONS") return new Response(null, { status: 204, headers: cors });
   const tok = req.headers.get("x-chat-token") || "";
-  if (!tok || !(await env.KV.get("cs:tok:" + (await sha(tok))))) return J({ error: "צריך להיכנס מחדש" }, 401);
+  if (!tok || tok.length > 256 || !(await env.KV.get("cs:tok:v2:" + (await sha(tok))))) return J({ error: "צריך להיכנס מחדש" }, 401);
   const op = url.pathname.split("/")[2];
   try {
     if (op === "claude_upload") {
@@ -173,7 +173,7 @@ async function claudeFileOut(req, env, url) {
   const J = (o, status = 200) => new Response(JSON.stringify(o), { status, headers: { "content-type": "application/json; charset=utf-8", "cache-control": "no-store", ...cors } });
   if (req.method === "OPTIONS") return new Response(null, { status: 204, headers: cors });
   const tok = req.headers.get("x-chat-token") || "";
-  if (!tok || !(await env.KV.get("cs:tok:" + (await sha(tok))))) return J({ error: "צריך להיכנס מחדש" }, 401);
+  if (!tok || tok.length > 256 || !(await env.KV.get("cs:tok:v2:" + (await sha(tok))))) return J({ error: "צריך להיכנס מחדש" }, 401);
   const id = upId(url.searchParams.get("cf"));
   const meta = id ? await env.KV.get("co:" + id, "json") : null;
   if (!meta) return J({ error: "הקובץ כבר לא שמור (קבצים נשמרים שבוע)" }, 404);

@@ -10,7 +10,7 @@ export async function gptMailboxApi(req, env, url) {
   const token=req.headers.get('x-chat-token')||'';
   if(!token||token.length>1024)return json({error:'צריך להיכנס מחדש'},401);
   const hash=[...new Uint8Array(await crypto.subtle.digest('SHA-256',new TextEncoder().encode(token)))].map(b=>b.toString(16).padStart(2,'0')).join('');
-  if(!await env.KV.get('cs:tok:'+hash))return json({error:'צריך להיכנס מחדש'},401);
+  if(!await env.KV.get('cs:tok:v2:'+hash))return json({error:'צריך להיכנס מחדש'},401);
   if(!env.GPT_DB)return json({error:'תיבת ההודעות עדיין לא הוגדרה'},503);
   try {
     const op=url.pathname.split('/').pop();

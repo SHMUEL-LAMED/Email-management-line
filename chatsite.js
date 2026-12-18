@@ -61,7 +61,7 @@ async function myUserId(env) {
   let me = await env.KV.get("g:me");
   if (me) return me;
   try { me = String((await gapi(env, `${PEOPLE}people/me?personFields=names`)).resourceName || "").replace("people/", ""); } catch {}
-  if (me) await env.KV.put("g:me", me, { expirationTtl: 30 * 86400 });
+  if (me) await env.KV.put("g:me", me, { expirationTtl: 8 * 3600 });
   return me || "";
 }
 async function userName(env, userRes) {
@@ -189,6 +189,19 @@ async function threadMessages(env, space, thread) {
   return j.messages || [];
 }
 const threadOk = (space, t) => typeof t === "string" && t.startsWith(space + "/threads/") && /^spaces\/[\w-]+\/threads\/[\w-]+$/.test(t);
+// מצב הקריאה של שרשור בגוגל צ'אט: תגובות של אחרים אחרי "קראתי עד" הן חדשות, כמו בגוגל צ'אט.
+// נשמר בזיכרון לזמן קצר, כי האתר מרענן כל כמה שניות: שרשור שנקרא כולו (או שאין לו מצב) – 10 דקות, שרשור עם חדשות – דקה.
+const TH_READ = new Map();
+const tms = (t) => Date.parse(t || "") || 0;
+async function threadRead(env, thread, latest) {
+  const c = TH_READ.get(thread), now = Date.now();
+  if (c && c.latest === latest && now - c.at < (c.read === null || tms(c.read) >= tms(latest) ? 600000 : 60000)) return c.read;
+  let read = null;
+  try { read = (await gapi(env, `${CHAT}users/me/${thread}/threadReadState`)).lastReadTime || null; } catch {}
+  TH_READ.set(thread, { latest, read, at: now });
+  if (TH_READ.size > 2000) TH_READ.delete(TH_READ.keys().next().value);
+  return read;
+}
 const msgOk = (space, m) => typeof m === "string" && m.startsWith(space + "/messages/") && /^spaces\/[\w-]+\/messages\/[\w.-]+$/.test(m);
 const isoOk = (t) => /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d+)?Z$/.test(String(t || ""));
 const emailOk = (e) => /^[^\s@"\\/]+@[^\s@"\\/]+\.[^\s@"\\/]+$/.test(String(e || "")) && String(e).length < 200;
@@ -351,6 +364,8 @@ export async function chatSiteApi(req, env, url) {
   const spaceOk = (s) => /^spaces\/[\w-]+$/.test(String(s || ""));
   try {
     if (op === "login") {
+      if (req.method !== "POST") return J({error:"שיטה לא מורשית"},405);
+      if (typeof body.pin !== "string" || body.pin.length > 128) return J({error:"בקשה לא תקינה"},400);
       // מונה ניסיונות שגויים נפרד מזה של הקו: 6 טעויות נועלות לשעה את האתר בלבד,
       // כדי שמי שמנחש קודים באתר (שפתוח לכולם) לא ינעל את הכניסה בטלפון
       const fails = +(await env.KV.get("cs:pinfails")) || 0;
@@ -363,13 +378,13 @@ export async function chatSiteApi(req, env, url) {
       }
       await env.KV.delete("cs:pinfails").catch(() => {});
       const tok = randKey(32);
-      await env.KV.put("cs:tok:" + (await sha(tok)), "1", { expirationTtl: 30 * 86400 });
+      await env.KV.put("cs:tok:v2:" + (await sha(tok)), "1", { expirationTtl: 30 * 86400 });
       await logEvent(env, "כניסה לאתר הצאט");
       return J({ token: tok });
     }
     const tok = req.headers.get("x-chat-token") || "";
-    if (!tok || !(await env.KV.get("cs:tok:" + (await sha(tok))))) return J({ error: "צריך להיכנס מחדש" }, 401);
-    if (op === "logout") { await env.KV.delete("cs:tok:" + (await sha(tok))); return J({ ok: true }); }
+    if (!tok || tok.length > 256 || !(await env.KV.get("cs:tok:v2:" + (await sha(tok))))) return J({ error: "צריך להיכנס מחדש" }, 401);
+    if (op === "logout") { await env.KV.delete("cs:tok:v2:" + (await sha(tok))); return J({ ok: true }); }
 
     if (op === "spaces") {
       const me = await myUserId(env);
@@ -428,6 +443,13 @@ export async function chatSiteApi(req, env, url) {
       // בתצוגה הראשית: רק הודעות פותחות, ולכל אחת מספר התגובות בשרשור
       const replies = {};
       if (op === "messages") for (const m of raw) if (m.threadReply && m.thread?.name) replies[m.thread.name] = (replies[m.thread.name] || 0) + 1;
+      // לכל שרשור: הזמנים של התגובות של אחרים, וכמה מהן אחרי "קראתי עד" של השרשור בגוגל
+      const others = {}, thRead = {};
+      if (op === "messages") {
+        for (const m of raw) if (m.threadReply && m.thread?.name && (m.sender?.name || "") !== "users/" + me) (others[m.thread.name] = others[m.thread.name] || []).push(m.createTime || "");
+        const ts = Object.keys(others).map((t) => [t, others[t].reduce((a, x) => (tms(x) > tms(a) ? x : a), "")]).sort((a, b) => tms(b[1]) - tms(a[1])).slice(0, 25);
+        for (let i = 0; i < ts.length; i += 8) await Promise.all(ts.slice(i, i + 8).map(async ([t, latest]) => { thRead[t] = { latest, read: await threadRead(env, t, latest) }; }));
+      }
       const msgs = [];
       const byName = Object.fromEntries(raw.map((m) => [m.name, m]));
       const nameOf = async (u) => names[u] || (await userName(env, u));
@@ -448,6 +470,7 @@ export async function chatSiteApi(req, env, url) {
           quote: qn ? { id: qn, text: qm ? snippet(qm) : "", who: qm ? await nameOf(qm.sender?.name || "") : "" } : null,
           edited: !!(m.lastUpdateTime && m.lastUpdateTime !== m.createTime && !m.deleteTime),
           thread: m.thread?.name || "", replies: replies[m.thread?.name] || 0,
+          ...(thRead[m.thread?.name] ? { lastRep: thRead[m.thread.name].latest, ...(thRead[m.thread.name].read !== null ? { thNew: others[m.thread.name].filter((x) => tms(x) > tms(thRead[m.thread.name].read)).length } : {}) } : {}),
           reacts: (m.emojiReactionSummaries || []).map((r) => ({ e: r.emoji?.unicode || (r.emoji?.customEmoji ? "🙂" : ""), n: r.reactionCount || 1 })).filter((r) => r.e),
           atts: (m.attachment || []).map((a) => ({ name: a.contentName || "קובץ", type: a.contentType || "", ref: a.attachmentDataRef?.resourceName || "", drive: a.driveDataRef?.driveFileId || "" })),
         });
@@ -556,12 +579,29 @@ export async function chatSiteApi(req, env, url) {
       if (body.uploadAction === "start") {
         const name = cleanName(body.name) || "file";
         const type = /^[\w.+-]+\/[\w.+-]+$/.test(body.type || "") ? body.type : "application/octet-stream";
-        const r = await fetch("https://chat.googleapis.com/resumable/upload/v1/" + body.space + "/attachments:upload?uploadType=resumable", {
+        const endpoint = "https://chat.googleapis.com/";
+        const options = {
           method:"POST",headers:{Authorization:"Bearer " + await accessToken(env),"Content-Type":"application/json; charset=UTF-8","X-Upload-Content-Type":type,"X-Upload-Content-Length":String(size)},body:JSON.stringify({filename:name}),redirect:"manual"
-        });
+        };
+        let r = await fetch(endpoint + "resumable/upload/v1/" + body.space + "/attachments:upload?uploadType=resumable", options);
+        if (r.status === 404 || r.status === 405) r = await fetch(endpoint + "upload/v1/" + body.space + "/attachments:upload?uploadType=resumable", options);
         const session = r.headers.get("location");
+        if ((!r.ok || !googleUploadUrl(session)) && size <= CHUNK && [400,404,405,501].includes(r.status)) {
+          const fallback = "multipart:" + JSON.stringify({name,type});
+          return J({session:fallback,proof:await uploadProof(env,tok,body.space,size,fallback)});
+        }
         if (!r.ok || !googleUploadUrl(session)) return J({error:"גוגל לא פתחה העלאה (" + r.status + ")"},502);
         return J({session,proof:await uploadProof(env,tok,body.space,size,session)});
+      }
+      if (body.uploadAction === "chunk" && typeof body.session === "string" && body.session.startsWith("multipart:")) {
+        if (size > CHUNK || body.offset !== 0 || body.proof !== await uploadProof(env,tok,body.space,size,body.session)) return J({error:"העלאה לא תקינה"},400);
+        const info = JSON.parse(body.session.slice(10));
+        const data = String(body.data || "");
+        if (data.length > Math.ceil(CHUNK/3)*4 || !/^[A-Za-z0-9+/]+={0,2}$/.test(data)) return J({error:"חלק לא תקין"},400);
+        const bytes = b64bytes(data);
+        if (bytes.length !== size) return J({error:"גודל חלק לא תקין"},400);
+        const attachment = await uploadAttachment(env,body.space,bytes,info.name,info.type);
+        return J({attachment,proof:await uploadProof(env,tok,body.space,attachment)});
       }
       if (body.uploadAction !== "chunk" || !googleUploadUrl(body.session) || body.proof !== await uploadProof(env,tok,body.space,size,body.session)) return J({error:"העלאה לא תקינה"},400);
       const offset = Number(body.offset), data = String(body.data || "");
@@ -803,6 +843,14 @@ export async function chatSiteApi(req, env, url) {
     }
     if (op === "read") {
       if (!spaceOk(body.space)) return J({ error: "שיחה לא תקינה" }, 400);
+      // שרשור: מסמנים כנקרא רק אותו, כמו בגוגל צ'אט
+      if (body.thread) {
+        if (!threadOk(body.space, body.thread)) return J({ error: "שרשור לא תקין" }, 400);
+        const t = new Date().toISOString();
+        await gapi(env, `${CHAT}users/me/${body.thread}/threadReadState?updateMask=lastReadTime`, { method: "PATCH", body: { lastReadTime: t } });
+        TH_READ.set(body.thread, { latest: "", read: t, at: Date.now() });
+        return J({ ok: true });
+      }
       await markRead(env, body.space);
       return J({ ok: true });
     }
