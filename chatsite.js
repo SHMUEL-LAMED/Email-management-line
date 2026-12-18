@@ -529,6 +529,9 @@ export async function chatSiteApi(req, env, url) {
       // בתצוגה הראשית: רק הודעות פותחות, ולכל אחת מספר התגובות בשרשור
       const replies = {};
       if (op === "messages") for (const m of raw) if (m.threadReply && m.thread?.name) replies[m.thread.name] = (replies[m.thread.name] || 0) + 1;
+      // מי ענה בכל שרשור (האחרון קודם), לתמונות שמתחת להודעה, כמו בגוגל צ'אט
+      const repBy = {};
+      if (op === "messages") for (const m of raw) if (m.threadReply && m.thread?.name && m.sender?.name) { const l = (repBy[m.thread.name] = repBy[m.thread.name] || []), i = l.indexOf(m.sender.name); if (i >= 0) l.splice(i, 1); l.push(m.sender.name); }
       // לכל שרשור: הזמנים של התגובות של אחרים, וכמה מהן אחרי "קראתי עד" של השרשור בגוגל
       const others = {}, thRead = {};
       if (op === "messages") {
@@ -556,6 +559,7 @@ export async function chatSiteApi(req, env, url) {
           quote: qn ? { id: qn, text: qm ? snippet(qm) : "", who: qm ? await nameOf(qm.sender?.name || "") : "" } : null,
           edited: !!(m.lastUpdateTime && m.lastUpdateTime !== m.createTime && !m.deleteTime),
           thread: m.thread?.name || "", replies: replies[m.thread?.name] || 0,
+          ...(repBy[m.thread?.name] && !m.threadReply ? { repliers: await Promise.all(repBy[m.thread.name].slice(-3).reverse().map(async (u) => ({ uid: u, who: u === "users/" + me ? "אתה" : await nameOf(u), photo: await photoOf(u) }))) } : {}),
           ...(thRead[m.thread?.name] && !m.threadReply ? { lastRep: thRead[m.thread.name].latest, ...(thRead[m.thread.name].read !== null ? { thNew: others[m.thread.name].filter((x) => tms(x) > tms(thRead[m.thread.name].read)).length } : {}) } : {}),
           reacts: (m.emojiReactionSummaries || []).map((r) => ({ e: r.emoji?.unicode || (r.emoji?.customEmoji ? "🙂" : ""), n: r.reactionCount || 1 })).filter((r) => r.e),
           atts: (m.attachment || []).map((a) => ({ name: a.contentName || "קובץ", type: a.contentType || "", ref: a.attachmentDataRef?.resourceName || "", drive: a.driveDataRef?.driveFileId || "" })),

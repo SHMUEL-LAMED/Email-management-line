@@ -62,6 +62,7 @@ assert(!("reps" in t1), "לאתר לא נשלחות כל התגובות, רק ת
 const ms = (await call("messages", null, T, "?space=spaces/G")).j;
 const r1 = ms.messages.find((m) => m.id === "spaces/G/messages/r1"), r2 = ms.messages.find((m) => m.id === "spaces/G/messages/r2");
 assert(r1.thNew === 2 && r1.replies === 4 && r2.thNew === 1, "בשיחה: מספר התגובות החדשות לכל שרשור, גם לשרשור שאני לא עוקב אחריו");
+assert(JSON.stringify(r1.repliers.map((x) => x.who)) === JSON.stringify(["משה כהן", "אתה"]) && !r2.repliers.some((x) => x.who === "אתה"), "מי ענה בשרשור: האחרון קודם, בלי כפילויות");
 assert(ms.old.length === 1 && ms.old[0].thread === "spaces/G/threads/T3" && ms.old[0].n === 1 && ms.old[0].root === "הודעה ישנה שלי" && ms.old[0].who === "משה כהן", "שרשור ישן עם תגובה חדשה מוחזר בנפרד, עם ההודעה הפותחת");
 
 assert((await call("read", { space: "spaces/G", thread: "spaces/X/threads/T1" }, T)).status === 400, "שרשור משיחה אחרת נדחה");
