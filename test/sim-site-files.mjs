@@ -9,7 +9,7 @@ const doObj = new CallState({ storage }, env);
 env.CALLS = { idFromName: () => "x", get: () => ({ fetch: (u, init) => doObj.fetch(u instanceof Request ? u : new Request(u, init)) }) };
 const ok = (c, m) => { if (!c) { console.error("FAIL:", m); process.exit(1); } };
 const sha = async (s) => [...new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(s)))].map((b) => b.toString(16).padStart(2, "0")).join("");
-kv.set("cs:tok:" + (await sha("tok1")), "1");
+kv.set("cs:tok:v2:" + (await sha("tok1")), "1");
 const W = (path, init = {}) => worker.fetch(new Request("https://w" + path, init), env, { waitUntil() {} });
 const bk = { "x-bridge-key": "bk" };
 // העלאה מהריצה
