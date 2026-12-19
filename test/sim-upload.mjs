@@ -10,7 +10,7 @@ const KV = {
 const env = { KV, BRIDGE_KEY: "bk" };
 const ok = (c, m) => { if (!c) { console.error("FAIL:", m); process.exit(1); } };
 const tok = "tok123";
-kv.set("cs:tok:" + createHash("sha256").update(tok).digest("hex"), "1");
+kv.set("cs:tok:v2:" + createHash("sha256").update(tok).digest("hex"), "1");
 const base = "https://w/chatsite/claude_upload";
 const up = (q, body, t = tok) => worker.fetch(new Request(base + "?" + q, { method: "POST", headers: { "x-chat-token": t }, body }), env, {});
 const bytes = new Uint8Array(7 * 1024 * 1024 + 123); for (let i = 0; i < bytes.length; i++) bytes[i] = (i * 31 + 7) & 255;
