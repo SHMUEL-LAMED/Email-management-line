@@ -608,13 +608,24 @@ export async function chatSiteApi(req, env, url) {
         return all;
       };
       const quote = v => "'" + String(v).replace(/\\/g,"\\\\").replace(/'/g,"\\'") + "'";
-      if (body.action === "index") { const files = await find("trashed = false and appProperties has { key=\'chatSource\' }","id,name,appProperties"); return J({files:files.map(f=>({key:f.appProperties?.chatSource,id:f.id,name:f.name})).filter(f=>f.key)}); }
+      const folderQuery = "trashed = false and 'root' in parents and mimeType = 'application/vnd.google-apps.folder' and name = " + quote("קבצי אתר הצ'אטים");
+      if (body.action === "index") {
+        const folders = await find(folderQuery, "id");
+        const byKey = new Map();
+        for (const folder of folders) {
+          const files = await find("trashed = false and " + quote(folder.id) + " in parents", "id,name,appProperties");
+          for (const f of files) if (f.appProperties?.chatSource && !byKey.has(f.appProperties.chatSource)) {
+            byKey.set(f.appProperties.chatSource, {key:f.appProperties.chatSource,id:f.id,name:f.name});
+          }
+        }
+        return J({files:[...byKey.values()]});
+      }
       const key = await sha(ref ? "ref:"+ref : "drive:"+drive);
       const marker = "appProperties has { key='chatSource' and value="+quote(key)+" }";
       const existing = (await find("trashed = false and "+marker))[0];
       if (existing) return J({id:existing.id,name:existing.name,reused:true});
       if (body.action === "status") return J({missing:true});
-      let folder = (await find("trashed = false and 'root' in parents and mimeType = 'application/vnd.google-apps.folder' and name = "+quote("קבצי אתר הצ'אטים"),"id,name"))[0];
+      let folder = (await find(folderQuery,"id,name"))[0];
       if (!folder) folder = await driveRequest("?fields=id,name",{method:"POST",body:JSON.stringify({name:"קבצי אתר הצ'אטים",mimeType:"application/vnd.google-apps.folder",parents:["root"]})});
       const metadata = {name,parents:[folder.id],appProperties:{chatSource:key}};
       let result;
@@ -629,7 +640,7 @@ export async function chatSiteApi(req, env, url) {
         // with an exact content checksum, never a filename-only match.
         let payload = source.body;
         if (length && Number(length) <= 32 * 1024 * 1024) {
-          const candidate = await find("trashed = false and 'root' in parents and 'me' in owners and createdTime >= '2026-12-10T20:05:00' and name = "+quote(name));
+          const candidate = await find("trashed = false and 'root' in parents and 'me' in owners and createdTime >= '2026-12-10T20:05:00Z' and name = "+quote(name));
           if (candidate.some(f=>f.sha256Checksum && String(f.size)===length)) {
             const bytes = await source.arrayBuffer();
             payload = bytes;
@@ -874,7 +885,19 @@ export async function chatSiteApi(req, env, url) {
     if (op === "addmember") {
       const email = String(body.email || "").trim().toLowerCase();
       if (!spaceOk(body.space) || !emailOk(email)) return J({ error: "כתובת לא תקינה" }, 400);
-      await gapi(env, `${CHAT}${body.space}/members`, { body: { member: { name: "users/" + email, type: "HUMAN" } } });
+      try {
+        await gapi(env, `${CHAT}${body.space}/members`, { body: { member: { name: "users/" + email, type: "HUMAN" } } });
+      } catch (e) {
+        // גוגל דחתה את ההוספה: מחזירים הסבר ברור במקום "שגיאה בשרת", והסיבה המלאה נשמרת ביומן
+        const why = {
+          400: "גוגל לא מאפשרת להוסיף את האדם הזה למרחב. ייתכן שהוא מחוץ לארגון, שכבר הוזמן, או שאין לו גוגל צ'אט",
+          404: "גוגל לא מצאה את האדם או את המרחב",
+          409: "האדם הזה כבר חבר במרחב או הוזמן אליו",
+        }[e.status];
+        if (!why) throw e;
+        await logEvent(env, "גוגל דחתה הוספת חבר מהאתר: " + String(e.message || e).slice(0, 300));
+        return J({ error: why }, e.status);
+      }
       await logEvent(env, "נוסף חבר לקבוצת צאט מהאתר: " + email);
       return J({ ok: true });
     }
