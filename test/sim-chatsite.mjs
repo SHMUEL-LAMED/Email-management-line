@@ -5,7 +5,7 @@ const kv = new Map([["g:refresh", "rt"], ["g:me", "1"]]);
 const KV = { get: async (k) => kv.get(k) ?? null, put: async (k, v) => { kv.set(k, String(v)); }, delete: async (k) => { kv.delete(k); } };
 const env = { KV, PIN: "1234", BRIDGE_KEY: "bk", BUSINESS_EMAIL: "x@example-biz.com" };
 const sent = [], sentFull = [], calls = [], uploads = [], changed = [];
-let reacted = false, rejectQuote = false;
+let reacted = false, rejectQuote = false, rejectMember = 0;
 const readTimes = [];
 const json = (o) => new Response(JSON.stringify(o), { headers: { "content-type": "application/json" } });
 globalThis.fetch = async (input, init = {}) => {
@@ -21,6 +21,7 @@ globalThis.fetch = async (input, init = {}) => {
     return json({ reactions: [{ name: "spaces/A/messages/2/reactions/r1", emoji: { unicode: "👍" }, user: { name: "users/2" } }] });
   }
   if (/\/members\/[\w.@-]+$/.test(url) && method === "DELETE") { changed.push("unmember " + url.split("/v1/")[1]); return json({}); }
+  if (url.endsWith("/members") && method === "POST" && rejectMember) return new Response(JSON.stringify({ error: { message: "Invalid membership state" } }), { status: rejectMember });
   if (url.endsWith("/members") && method === "POST") { changed.push("member " + JSON.parse(init.body).member.name); return json({}); }
   if (/\/v1\/spaces\/[\w-]+\?updateMask=displayName$/.test(url)) { changed.push("rename " + JSON.parse(init.body).displayName); return json({ displayName: JSON.parse(init.body).displayName }); }
   if (/\/messages\/[\w.-]+(\?|$)/.test(url)) {
@@ -107,6 +108,12 @@ const gp = await call("group", { name: "צוות חדש", emails: ["a@example-bi
 assert(gp.j.space === "spaces/GRP" && gp.j.dm === false && changed.includes("setup צוות חדש:2"), "קבוצה חדשה עם חברים (בלי כפילויות)");
 assert((await call("group", { name: "", emails: ["a@example-biz.com"] }, T)).status === 400 && (await call("group", { name: "x", emails: ["bad"] }, T)).status === 400, "קבוצה בלי שם או עם כתובת שגויה נדחית");
 await call("addmember", { space: "spaces/A", email: "new@example-biz.com" }, T);
+for (const [code, text] of [[400, "גוגל לא מאפשרת"], [404, "לא מצאה"], [409, "כבר חבר"], [500, "שגיאה בשרת"]]) {
+  rejectMember = code;
+  const r = await call("addmember", { space: "spaces/A", email: "new@example-biz.com" }, T);
+  assert(r.status === code && r.j.error.includes(text), "דחיית הוספת חבר מגוגל: " + code);
+}
+rejectMember = 0;
 await call("removemember", { space: "spaces/A", mid: "spaces/A/members/2" }, T);
 await call("leave", { space: "spaces/A" }, T);
 await call("rename", { space: "spaces/B", name: "שם חדש" }, T);

@@ -885,7 +885,19 @@ export async function chatSiteApi(req, env, url) {
     if (op === "addmember") {
       const email = String(body.email || "").trim().toLowerCase();
       if (!spaceOk(body.space) || !emailOk(email)) return J({ error: "כתובת לא תקינה" }, 400);
-      await gapi(env, `${CHAT}${body.space}/members`, { body: { member: { name: "users/" + email, type: "HUMAN" } } });
+      try {
+        await gapi(env, `${CHAT}${body.space}/members`, { body: { member: { name: "users/" + email, type: "HUMAN" } } });
+      } catch (e) {
+        // גוגל דחתה את ההוספה: מחזירים הסבר ברור במקום "שגיאה בשרת", והסיבה המלאה נשמרת ביומן
+        const why = {
+          400: "גוגל לא מאפשרת להוסיף את האדם הזה למרחב. ייתכן שהוא מחוץ לארגון, שכבר הוזמן, או שאין לו גוגל צ'אט",
+          404: "גוגל לא מצאה את האדם או את המרחב",
+          409: "האדם הזה כבר חבר במרחב או הוזמן אליו",
+        }[e.status];
+        if (!why) throw e;
+        await logEvent(env, "גוגל דחתה הוספת חבר מהאתר: " + String(e.message || e).slice(0, 300));
+        return J({ error: why }, e.status);
+      }
       await logEvent(env, "נוסף חבר לקבוצת צאט מהאתר: " + email);
       return J({ ok: true });
     }
