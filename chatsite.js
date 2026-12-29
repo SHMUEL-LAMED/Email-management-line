@@ -664,6 +664,36 @@ export async function chatSiteApi(req, env, url) {
       if (!result.ok || !saved.id) return J({error:"העלאה לדרייב נכשלה ("+result.status+")"},502);
       return J({id:saved.id,name:saved.name || name});
     }
+    if (op === "file" && url.searchParams.has("drive")) {
+      // סרטון מקישור לדרייב (האזור "סרטונים מדרייב" באתר): info=1 מחזיר פרטים, ו-b64=1 מחזיר חלק כטקסט, כמו סרטון מהצאט.
+      // קריאה בלבד, רק סרטונים ושמע, ורק מה שהחשבון המחובר רשאי להוריד
+      const id = url.searchParams.get("drive") || "", rk = url.searchParams.get("rk") || "";
+      if (!/^[\w-]{10,200}$/.test(id) || !/^[\w-]{0,64}$/.test(rk)) return J({ error: "קישור לא תקין" }, 400);
+      const auth = { Authorization: "Bearer " + (await accessToken(env)), ...(rk ? { "X-Goog-Drive-Resource-Keys": id + "/" + rk } : {}) };
+      const file = "https://www.googleapis.com/drive/v3/files/" + id + "?supportsAllDrives=true&";
+      const fail = (r) => r.status === 404 ? J({ error: "הסרטון לא נמצא, או שאין לחשבון שלך הרשאה לצפות בו" }, 404)
+        : r.status === 403 ? J({ error: "דרייב לא מאפשר להוריד את הסרטון הזה (אין הרשאה, או שבעל הקובץ חסם הורדה)" }, 403)
+        : J({ error: "דרייב לא ענה. נסה שוב." }, 502);
+      if (url.searchParams.get("info") === "1") {
+        const r = await fetch(file + "fields=id,name,mimeType,size,capabilities(canDownload),shortcutDetails", { headers: auth });
+        if (!r.ok) return fail(r);
+        const f = await r.json(), to = f.shortcutDetails;
+        if (to?.targetId) return J({ shortcut: to.targetId, rk: to.targetResourceKey || "" });
+        if (!/^(video|audio)\//.test(f.mimeType || "")) return J({ error: "הקישור הזה לא מוביל לסרטון" }, 415);
+        if (f.capabilities?.canDownload === false) return fail({ status: 403 });
+        return J({ id: f.id, name: f.name || "סרטון", type: f.mimeType, size: Number(f.size) || 0 });
+      }
+      const range = url.searchParams.get("range") || "", m = /^bytes=(\d{1,15})-(\d{1,15})$/.exec(range);
+      if (url.searchParams.get("b64") !== "1" || !m || +m[2] < +m[1] || +m[2] - +m[1] >= B64_PART) return J({ error: "טווח לא תקין" }, 400);
+      const r = await fetch(file + "alt=media", { headers: { ...auth, Range: range } });
+      if (r.status === 416) return J({ error: "סוף הקובץ" }, 416);
+      if (!r.ok) return fail(r);
+      const type = (r.headers.get("content-type") || "").split(";")[0], cr = /\/(\d+)$/.exec(r.headers.get("content-range") || "");
+      // בלי תשובה חלקית היינו קוראים סרטון שלם לזיכרון
+      if (r.status !== 206 || !cr || !/^(video|audio)\/|^application\/octet-stream$/.test(type)) { await r.body?.cancel(); return J({ error: "אי אפשר לנגן את הקובץ הזה" }, 415); }
+      const bytes = new Uint8Array(await r.arrayBuffer());
+      return J({ data: toB64(bytes), start: +m[1], size: bytes.length, total: +cr[1], type });
+    }
     if (op === "file") {
       // הורדת קובץ שצורף בצאט (דרך ה-API של גוגל, עם אותו חיבור)
       const ref = url.searchParams.get("ref") || "";
